@@ -1,0 +1,1014 @@
+diff --git a/public/config.js b/public/config.js
+index e69de29..965803d 100644
+--- a/public/config.js
++++ b/public/config.js
+@@ -0,0 +1 @@
++window.env = { HIDE_CHARTDB_CLOUD: 'true', DISABLE_ANALYTICS: 'true' };
+diff --git a/src/live/live-client.ts b/src/live/live-client.ts
+new file mode 100644
+index 0000000..cfc4c7e
+--- /dev/null
++++ b/src/live/live-client.ts
+@@ -0,0 +1,114 @@
++import type { Diagram } from '@/lib/domain/diagram';
++import type { DBTable } from '@/lib/domain/db-table';
++
++export type Severity = 'critical' | 'high' | 'medium' | 'low';
++export interface LiveFinding {
++    id: string;
++    source: 'rules' | 'reviewer';
++    level: string;
++    severity: Severity;
++    title: string;
++    detail: string;
++    consequence?: string;
++    suggestion?: string;
++    status: 'open' | 'sent' | 'dismissed' | 'resolved';
++    note?: string;
++}
++export interface LiveChange {
++    id: string;
++    at: string;
++    items: { kind: string; table: string; text: string }[];
++    tables: string[];
++    trigger: { source: string; command?: string; agent?: string };
++    git: { branch?: string; commit?: string; files: string[] };
++    report?: {
++        feature: string;
++        changeType: string;
++        reason: string;
++        files?: string[];
++    };
++    review?: { verdict: string; summary: string };
++    findings: LiveFinding[];
++    undo: { sql: string[]; dataLoss: string[] };
++}
++export interface LiveState {
++    project: string;
++    projectId: string;
++    status: string;
++    error?: string;
++    database?: string;
++    tables: number;
++    snapshot?: string;
++    choices?: { envFile: string; database: string; local: boolean }[];
++    reviewer: { enabled: boolean; mode: 'advise' | 'gate' };
++}
++
++export const api = async <T>(path: string, body?: unknown): Promise<T> => {
++    const res = await fetch(`/api/${path}`, {
++        method: body === undefined ? 'GET' : 'POST',
++        headers:
++            body === undefined ? {} : { 'content-type': 'application/json' },
++        body: body === undefined ? undefined : JSON.stringify(body),
++    });
++    const json = await res.json();
++    if (!res.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
++    return json as T;
++};
++
++type Spot = { x: number; y: number; width?: number | null; color?: string };
++const key = (id: string) => `schemawatch-layout-${id}`;
++
++export const readLayout = (id: string): Record<string, Spot> => {
++    try {
++        return JSON.parse(localStorage.getItem(key(id)) ?? '{}');
++    } catch {
++        return {};
++    }
++};
++export const saveLayout = (id: string, tables: DBTable[]) => {
++    const all = readLayout(id);
++    for (const t of tables)
++        all[t.id] = { x: t.x, y: t.y, width: t.width, color: t.color };
++    try {
++        localStorage.setItem(key(id), JSON.stringify(all));
++    } catch {
++        // storage full or blocked: the layout just is not remembered
++    }
++};
++
++/** Keeps every known table where the person left it; stacks new ones beside the rest. */
++export const placeTables = (diagram: Diagram): Diagram => {
++    const spots = readLayout(diagram.id);
++    const tables = diagram.tables ?? [];
++    const known = tables.filter((t) => spots[t.id]);
++    const placed = known.map((t) => ({ ...t, ...spots[t.id] }) as DBTable);
++    let result = tables;
++    if (known.length) {
++        const x = Math.max(...placed.map((t) => t.x + (t.width ?? 224))) + 120;
++        let y = Math.min(...placed.map((t) => t.y));
++        const fresh = tables
++            .filter((t) => !spots[t.id])
++            .map((t) => {
++                const spot = { ...t, x, y };
++                y += 90 + Math.min(t.fields.length, 11) * 32;
++                return spot;
++            });
++        result = [...placed, ...fresh];
++    }
++    saveLayout(diagram.id, result);
++    return {
++        ...diagram,
++        createdAt: new Date(diagram.createdAt),
++        updatedAt: new Date(diagram.updatedAt),
++        tables: result,
++    };
++};
++
++export const fetchDiagram = async (): Promise<Diagram | undefined> => {
++    try {
++        const { diagram } = await api<{ diagram: Diagram }>('diagram');
++        return placeTables(diagram);
++    } catch {
++        return undefined;
++    }
++};
+diff --git a/src/live/live-panel.tsx b/src/live/live-panel.tsx
+new file mode 100644
+index 0000000..6e82e7b
+--- /dev/null
++++ b/src/live/live-panel.tsx
+@@ -0,0 +1,579 @@
++import React, { useCallback, useEffect, useRef, useState } from 'react';
++import { useReactFlow } from '@xyflow/react';
++import { ChevronRight, Copy, Eye, Radio, Undo2 } from 'lucide-react';
++import { useChartDB } from '@/hooks/use-chartdb';
++import { useDiff } from '@/context/diff-context/use-diff';
++import { Button } from '@/components/button/button';
++import { cn } from '@/lib/utils';
++import type { Diagram } from '@/lib/domain/diagram';
++import type {
++    LiveChange,
++    LiveFinding,
++    LiveState,
++    Severity,
++} from './live-client';
++import { api, fetchDiagram, placeTables, saveLayout } from './live-client';
++
++const SEVERITY: Record<Severity, string> = {
++    critical: 'bg-red-600 text-white',
++    high: 'bg-orange-600 text-white',
++    medium: 'bg-amber-200 text-amber-950',
++    low: 'bg-secondary text-secondary-foreground',
++};
++const VERDICT: Record<string, string> = {
++    approve: 'Reviewer approves',
++    approve_with_notes: 'Reviewer approves, with notes',
++    needs_changes: 'Reviewer wants changes',
++    undo: 'Reviewer says undo this',
++};
++const STATUS: Record<LiveFinding['status'], string> = {
++    open: '',
++    sent: 'Sent to agent',
++    dismissed: 'Dismissed',
++    resolved: 'Handled',
++};
++
++const ago = (iso: string) => {
++    const m = Math.round((Date.now() - Date.parse(iso)) / 60000);
++    if (m < 1) return 'just now';
++    if (m < 60) return `${m} min ago`;
++    if (m < 1440) return `${Math.round(m / 60)} h ago`;
++    return new Date(iso).toLocaleDateString(undefined, {
++        day: 'numeric',
++        month: 'short',
++    });
++};
++const sign = (kind: string) =>
++    kind.endsWith('added') ? '+' : kind.endsWith('removed') ? '−' : '~';
++
++/** A readable name for a change that the agent has not explained yet. */
++const fallbackTitle = (c: LiveChange) => {
++    const made = c.items.filter((i) => i.kind === 'table.added');
++    const gone = c.items.filter((i) => i.kind === 'table.removed');
++    const names = (l: { table: string }[]) => l.map((i) => i.table).join(', ');
++    const rest = c.tables.filter(
++        (t) => ![...made, ...gone].some((i) => i.table === t)
++    );
++    const parts = [
++        made.length && `new ${names(made)}`,
++        gone.length && `dropped ${names(gone)}`,
++        rest.length && `changed ${rest.join(', ')}`,
++    ].filter(Boolean);
++    const text = parts.join('; ');
++    return text.charAt(0).toUpperCase() + text.slice(1);
++};
++
++const FindingRow: React.FC<{
++    finding: LiveFinding;
++    onDecide: (action: 'fix' | 'dismiss') => void;
++}> = ({ finding: f, onDecide }) => (
++    <li className={cn('py-3', f.status !== 'open' && 'opacity-60')}>
++        <div className="flex items-start gap-2">
++            <span
++                className={cn(
++                    'mt-px shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium leading-none',
++                    SEVERITY[f.severity]
++                )}
++            >
++                {f.severity}
++            </span>
++            <p className="break-words text-sm font-medium leading-snug">
++                {f.title}
++            </p>
++        </div>
++        <p className="mt-1.5 break-words text-[13px] leading-snug text-muted-foreground">
++            {f.detail} {f.consequence}
++        </p>
++        {f.suggestion ? (
++            <p className="mt-1.5 break-words text-[13px] leading-snug">
++                <span className="font-medium">Better:</span> {f.suggestion}
++            </p>
++        ) : null}
++        {f.status === 'open' ? (
++            <div className="mt-2 flex gap-2">
++                <Button
++                    size="sm"
++                    variant="outline"
++                    className="h-7 text-xs"
++                    onClick={() => onDecide('fix')}
++                >
++                    Ask agent to fix
++                </Button>
++                <Button
++                    size="sm"
++                    variant="ghost"
++                    className="h-7 text-xs"
++                    onClick={() => onDecide('dismiss')}
++                >
++                    Dismiss
++                </Button>
++            </div>
++        ) : (
++            <p className="mt-1.5 text-xs font-medium">
++                {STATUS[f.status]}
++                {f.note ? `: ${f.note}` : ''}
++            </p>
++        )}
++    </li>
++);
++
++const ChangeCard: React.FC<{
++    change: LiveChange;
++    open: boolean;
++    shown: boolean;
++    onToggle: () => void;
++    onShow: () => void;
++    onError: (m: string) => void;
++}> = ({ change: c, open, shown, onToggle, onShow, onError }) => {
++    const [note, setNote] = useState('');
++    const [undoSent, setUndoSent] = useState(false);
++    const active = c.findings.filter((f) => f.status === 'open');
++    const worst = active[0]?.severity;
++    const files = c.report?.files?.length ? c.report.files : c.git.files;
++    const decide = async (action: string, findingId?: string) => {
++        try {
++            await api('decide', {
++                changeId: c.id,
++                findingId,
++                action,
++                note: note || undefined,
++            });
++            setNote('');
++            if (action === 'undo') setUndoSent(true);
++        } catch (e) {
++            onError((e as Error).message);
++        }
++    };
++    return (
++        <li className={cn('border-b', shown && 'bg-secondary/50')}>
++            <div className="flex items-start">
++                <button
++                    type="button"
++                    onClick={onToggle}
++                    aria-expanded={open}
++                    className="flex min-w-0 flex-1 items-start gap-2 py-3 pl-3 text-left"
++                >
++                    <ChevronRight
++                        className={cn(
++                            'mt-0.5 size-4 shrink-0 text-muted-foreground transition-transform',
++                            open && 'rotate-90'
++                        )}
++                    />
++                    <span className="min-w-0 flex-1">
++                        <span className="block break-words text-sm font-medium leading-snug">
++                            {c.report?.feature ?? fallbackTitle(c)}
++                        </span>
++                        <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
++                            <span>{ago(c.at)}</span>
++                            <span>
++                                {c.items.length} change
++                                {c.items.length === 1 ? '' : 's'} in{' '}
++                                {c.tables.length} table
++                                {c.tables.length === 1 ? '' : 's'}
++                            </span>
++                            {worst ? (
++                                <span
++                                    className={cn(
++                                        'rounded px-1.5 py-0.5 font-medium leading-none',
++                                        SEVERITY[worst]
++                                    )}
++                                >
++                                    {active.length} to look at
++                                </span>
++                            ) : null}
++                        </span>
++                    </span>
++                </button>
++                <Button
++                    size="sm"
++                    variant={shown ? 'default' : 'ghost'}
++                    className="m-2 h-7 shrink-0 gap-1 px-2 text-xs"
++                    onClick={onShow}
++                    aria-pressed={shown}
++                    title="Highlight this change on the diagram"
++                >
++                    <Eye className="size-3.5" />
++                    {shown ? 'Showing' : 'Show'}
++                </Button>
++            </div>
++            {open ? (
++                <div className="select-text space-y-4 px-3 pb-4 pl-9">
++                    <p className="break-words text-[13px] leading-snug">
++                        {c.report
++                            ? c.report.reason
++                            : 'The agent has not explained this change yet.'}
++                    </p>
++                    {c.review ? (
++                        <div className="rounded-md border p-2.5">
++                            <p className="text-sm font-medium">
++                                {VERDICT[c.review.verdict] ?? c.review.verdict}
++                            </p>
++                            <p className="mt-1 break-words text-[13px] leading-snug text-muted-foreground">
++                                {c.review.summary}
++                            </p>
++                        </div>
++                    ) : null}
++                    <ul className="space-y-1 font-mono text-xs leading-snug">
++                        {c.items.map((i, n) => (
++                            <li key={n} className="flex gap-2">
++                                <span
++                                    className={cn(
++                                        'w-2 shrink-0 font-bold',
++                                        sign(i.kind) === '+' &&
++                                            'text-green-700 dark:text-green-400',
++                                        sign(i.kind) === '−' &&
++                                            'text-red-700 dark:text-red-400',
++                                        sign(i.kind) === '~' &&
++                                            'text-sky-700 dark:text-sky-400'
++                                    )}
++                                >
++                                    {sign(i.kind)}
++                                </span>
++                                <span className="min-w-0 break-words">
++                                    {i.text}
++                                </span>
++                            </li>
++                        ))}
++                    </ul>
++                    {c.findings.length ? (
++                        <ul className="divide-y border-t">
++                            {c.findings.map((f) => (
++                                <FindingRow
++                                    key={f.id}
++                                    finding={f}
++                                    onDecide={(a) => decide(a, f.id)}
++                                />
++                            ))}
++                        </ul>
++                    ) : null}
++                    {files.length || c.trigger.command ? (
++                        <div className="text-xs text-muted-foreground">
++                            {c.trigger.command ? (
++                                <p className="break-all">
++                                    Ran:{' '}
++                                    <code className="font-mono">
++                                        {c.trigger.command}
++                                    </code>
++                                </p>
++                            ) : null}
++                            {files.length ? (
++                                <>
++                                    <p className="mt-2 font-medium text-foreground">
++                                        {c.report?.files?.length
++                                            ? 'Code behind this change'
++                                            : 'Code edited at that time'}
++                                    </p>
++                                    <ul className="mt-1 space-y-0.5 font-mono">
++                                        {files.slice(0, 8).map((f) => (
++                                            <li key={f} className="break-all">
++                                                {f}
++                                            </li>
++                                        ))}
++                                    </ul>
++                                </>
++                            ) : null}
++                        </div>
++                    ) : null}
++                    <details className="text-[13px]">
++                        <summary className="cursor-pointer font-medium">
++                            Undo this change
++                        </summary>
++                        {c.undo.dataLoss.map((d) => (
++                            <p
++                                key={d}
++                                className="mt-2 leading-snug text-red-700 dark:text-red-400"
++                            >
++                                {d}
++                            </p>
++                        ))}
++                        <pre className="mt-2 max-h-52 overflow-auto whitespace-pre-wrap break-words rounded-md bg-secondary p-2 font-mono text-xs">
++                            {c.undo.sql.join('\n')}
++                        </pre>
++                        <div className="mt-2 flex gap-2">
++                            <Button
++                                size="sm"
++                                variant="outline"
++                                className="h-7 gap-1 text-xs"
++                                disabled={undoSent}
++                                onClick={() => decide('undo')}
++                            >
++                                <Undo2 className="size-3.5" />
++                                {undoSent
++                                    ? 'Sent to agent'
++                                    : 'Ask agent to undo'}
++                            </Button>
++                            <Button
++                                size="sm"
++                                variant="ghost"
++                                className="h-7 gap-1 text-xs"
++                                onClick={() =>
++                                    navigator.clipboard.writeText(
++                                        c.undo.sql.join('\n')
++                                    )
++                                }
++                            >
++                                <Copy className="size-3.5" />
++                                Copy SQL
++                            </Button>
++                        </div>
++                    </details>
++                    <input
++                        value={note}
++                        onChange={(e) => setNote(e.target.value)}
++                        aria-label="Note for the agent"
++                        placeholder="Note to send with your next click (optional)"
++                        className="h-8 w-full rounded-md border bg-background px-2 text-[13px]"
++                    />
++                </div>
++            ) : null}
++        </li>
++    );
++};
++
++export const LivePanel: React.FC = () => {
++    const { updateDiagramData, loadDiagramFromData, currentDiagram } =
++        useChartDB();
++    const { calculateDiff, resetDiff, hasDiff } = useDiff();
++    const { fitView } = useReactFlow();
++    const [state, setState] = useState<LiveState>();
++    const [changes, setChanges] = useState<LiveChange[]>([]);
++    const [open, setOpen] = useState<string>();
++    const [shown, setShown] = useState<string>();
++    const [error, setError] = useState<string>();
++    const [online, setOnline] = useState(false);
++    const shownRef = useRef<string>();
++    shownRef.current = shown;
++
++    const zoomTo = useCallback(
++        (ids?: string[]) =>
++            setTimeout(
++                () =>
++                    fitView({
++                        duration: 400,
++                        padding: 0.25,
++                        maxZoom: 1,
++                        nodes: ids?.map((id) => ({ id })),
++                    }),
++                250
++            ),
++        [fitView]
++    );
++    const refreshLog = useCallback(async () => {
++        const [s, c] = await Promise.all([
++            api<LiveState>('state'),
++            api<LiveChange[]>('changes'),
++        ]);
++        setState(s);
++        setChanges(c);
++        return c;
++    }, []);
++    const showCurrent = useCallback(async () => {
++        const d = await fetchDiagram();
++        setShown(undefined);
++        resetDiff();
++        if (d) await updateDiagramData(d, { forceUpdateStorage: true });
++    }, [resetDiff, updateDiagramData]);
++    const showChange = useCallback(
++        async (id: string) => {
++            const r = await api<{ before: Diagram; after: Diagram }>(
++                `change?id=${id}`
++            );
++            const before = placeTables(r.before);
++            const after = placeTables(r.after);
++            resetDiff();
++            loadDiagramFromData(before);
++            calculateDiff({ diagram: before, newDiagram: after });
++            setShown(id);
++            const c = (await api<LiveChange[]>('changes')).find(
++                (x) => x.id === id
++            );
++            const ids = [...(before.tables ?? []), ...(after.tables ?? [])]
++                .filter((t) =>
++                    c?.tables.some((n) => n.split('.').pop() === t.name)
++                )
++                .map((t) => t.id);
++            zoomTo([...new Set(ids)]);
++        },
++        [resetDiff, loadDiagramFromData, calculateDiff, zoomTo]
++    );
++
++    // Remember where the person drags tables, but not while a past change is on screen.
++    useEffect(() => {
++        if (!hasDiff && state && currentDiagram.id === state.projectId)
++            saveLayout(state.projectId, currentDiagram.tables ?? []);
++    }, [currentDiagram, hasDiff, state]);
++
++    const handlers = useRef({ refreshLog, showCurrent, showChange });
++    handlers.current = { refreshLog, showCurrent, showChange };
++    useEffect(() => {
++        const fail = (e: Error) => setError(e.message);
++        const es = new EventSource('/api/events');
++        es.onopen = () => {
++            setOnline(true);
++            handlers.current.refreshLog().catch(fail);
++        };
++        es.onerror = () => setOnline(false);
++        es.addEventListener('state', () => {
++            handlers.current.refreshLog().catch(fail);
++        });
++        es.addEventListener('schema', () => {
++            handlers.current.refreshLog().catch(fail);
++            handlers.current.showCurrent().catch(fail);
++        });
++        let latest: string | undefined;
++        es.addEventListener('change', (e) => {
++            const { id } = JSON.parse((e as MessageEvent).data);
++            handlers.current
++                .refreshLog()
++                .then((list) => {
++                    // A brand-new change opens itself; edits to old ones do not move the view.
++                    if (list[0]?.id === id && id !== latest) {
++                        const isNew =
++                            Date.now() - Date.parse(list[0].at) < 15000;
++                        latest = id;
++                        if (isNew) {
++                            setOpen(id);
++                            return handlers.current.showChange(id);
++                        }
++                    }
++                })
++                .catch(fail);
++        });
++        return () => es.close();
++    }, []);
++
++    const reviewer = !state?.reviewer.enabled ? 'off' : state.reviewer.mode;
++    const connected = state?.status === 'connected';
++    return (
++        <aside className="flex h-full flex-col border-l bg-background">
++            <header className="space-y-2 border-b p-3">
++                <div className="flex items-center gap-2">
++                    <Radio
++                        className={cn(
++                            'size-4 shrink-0',
++                            online && connected
++                                ? 'text-green-700 dark:text-green-400'
++                                : 'text-red-700 dark:text-red-400'
++                        )}
++                    />
++                    <h2 className="truncate text-sm font-semibold">
++                        {state?.project ?? 'SchemaWatch'}
++                    </h2>
++                </div>
++                <p className="break-words text-xs text-muted-foreground">
++                    {!online
++                        ? 'SchemaWatch is not running. It starts again with your next agent session.'
++                        : connected
++                          ? `Watching ${state?.database}, ${state?.tables} tables`
++                          : (state?.error ?? 'No database connected')}
++                </p>
++                {online && !connected
++                    ? state?.choices?.map((c) => (
++                          <Button
++                              key={c.envFile}
++                              size="sm"
++                              variant="outline"
++                              className="h-auto w-full justify-start whitespace-normal py-1.5 text-left text-xs"
++                              onClick={() => {
++                                  if (
++                                      !c.local &&
++                                      !window.confirm(
++                                          `${c.database} is not on this computer. SchemaWatch only reads its structure. Connect?`
++                                      )
++                                  )
++                                      return;
++                                  api('connect', {
++                                      envFile: c.envFile,
++                                      allowRemote: !c.local,
++                                  })
++                                      .then(refreshLog)
++                                      .catch((e) => setError(e.message));
++                              }}
++                          >
++                              Connect {c.database} ({c.envFile})
++                          </Button>
++                      ))
++                    : null}
++                <label className="flex items-center justify-between gap-2 text-[13px]">
++                    Reviewer agent
++                    <select
++                        value={reviewer}
++                        className="h-7 rounded-md border bg-background px-1.5 text-[13px]"
++                        onChange={(e) => {
++                            const v = e.target.value;
++                            api(
++                                'settings',
++                                v === 'off'
++                                    ? { enabled: false }
++                                    : { enabled: true, mode: v }
++                            )
++                                .then(refreshLog)
++                                .catch((x) => setError(x.message));
++                        }}
++                    >
++                        <option value="off">Off</option>
++                        <option value="advise">On, advises</option>
++                        <option value="gate">On, strict</option>
++                    </select>
++                </label>
++                {error ? (
++                    <p
++                        role="alert"
++                        className="text-xs text-red-700 dark:text-red-400"
++                    >
++                        {error}
++                    </p>
++                ) : null}
++            </header>
++            {shown ? (
++                <div className="flex items-center justify-between gap-2 border-b bg-secondary px-3 py-2 text-xs">
++                    <span>
++                        Diagram shows one change: green added, red removed.
++                    </span>
++                    <Button
++                        size="sm"
++                        variant="outline"
++                        className="h-7 shrink-0 text-xs"
++                        onClick={() =>
++                            showCurrent()
++                                .then(() => zoomTo())
++                                .catch((e) => setError(e.message))
++                        }
++                    >
++                        Back to live
++                    </Button>
++                </div>
++            ) : null}
++            <ul className="min-h-0 flex-1 overflow-y-auto">
++                {changes.map((c) => (
++                    <ChangeCard
++                        key={c.id}
++                        change={c}
++                        open={open === c.id}
++                        shown={shown === c.id}
++                        onToggle={() =>
++                            setOpen(open === c.id ? undefined : c.id)
++                        }
++                        onShow={() =>
++                            (shown === c.id
++                                ? showCurrent()
++                                : showChange(c.id)
++                            ).catch((e) => setError(e.message))
++                        }
++                        onError={setError}
++                    />
++                ))}
++                {!changes.length ? (
++                    <li className="p-4 text-[13px] leading-snug text-muted-foreground">
++                        No structure changes yet. When the agent runs a
++                        migration, it appears here.
++                    </li>
++                ) : null}
++            </ul>
++            <p className="border-t px-3 py-2 text-xs text-muted-foreground">
++                This diagram mirrors the database. Moving tables is saved;
++                editing them here does not change the database.
++            </p>
++        </aside>
++    );
++};
+diff --git a/src/pages/editor-page/editor-desktop-layout.tsx b/src/pages/editor-page/editor-desktop-layout.tsx
+index c3a56a5..a3371eb 100644
+--- a/src/pages/editor-page/editor-desktop-layout.tsx
++++ b/src/pages/editor-page/editor-desktop-layout.tsx
+@@ -11,6 +11,7 @@ import type { Diagram } from '@/lib/domain/diagram';
+ import { cn } from '@/lib/utils';
+ import { SidebarProvider } from '@/components/sidebar/sidebar';
+ import { EditorSidebar } from './editor-sidebar/editor-sidebar';
++import { LivePanel } from '@/live/live-panel';
+ import { TopNavbar } from './top-navbar/top-navbar';
+ 
+ export interface EditorDesktopLayoutProps {
+@@ -32,8 +33,8 @@ export const EditorDesktopLayout: React.FC<EditorDesktopLayoutProps> = ({
+                 <EditorSidebar />
+                 <ResizablePanelGroup direction="horizontal">
+                     <ResizablePanel
+-                        defaultSize={25}
+-                        minSize={25}
++                        defaultSize={20}
++                        minSize={15}
+                         maxSize={isSidePanelShowed ? 99 : 0}
+                         className={cn('transition-[flex-grow] duration-200', {
+                             'min-w-[350px]': isSidePanelShowed,
+@@ -45,9 +46,17 @@ export const EditorDesktopLayout: React.FC<EditorDesktopLayoutProps> = ({
+                         disabled={!isSidePanelShowed}
+                         className={!isSidePanelShowed ? 'hidden' : ''}
+                     />
+-                    <ResizablePanel defaultSize={75}>
++                    <ResizablePanel defaultSize={52}>
+                         <Canvas initialTables={initialDiagram?.tables ?? []} />
+                     </ResizablePanel>
++                    <ResizableHandle />
++                    <ResizablePanel
++                        defaultSize={28}
++                        minSize={18}
++                        className="min-w-[320px]"
++                    >
++                        <LivePanel />
++                    </ResizablePanel>
+                 </ResizablePanelGroup>
+             </SidebarProvider>
+         </>
+diff --git a/src/pages/editor-page/editor-page.tsx b/src/pages/editor-page/editor-page.tsx
+index 8cc63ae..1ecd15d 100644
+--- a/src/pages/editor-page/editor-page.tsx
++++ b/src/pages/editor-page/editor-page.tsx
+@@ -76,8 +76,8 @@ const EditorPageComponent: React.FC = () => {
+             <Helmet>
+                 <title>
+                     {diagramName
+-                        ? `ChartDB - ${diagramName} Diagram | Visualize Database Schemas`
+-                        : 'ChartDB - Create & Visualize Database Schema Diagrams'}
++                        ? `${diagramName} database | SchemaWatch`
++                        : 'SchemaWatch'}
+                 </title>
+             </Helmet>
+             <section
+diff --git a/src/pages/editor-page/top-navbar/top-navbar.tsx b/src/pages/editor-page/top-navbar/top-navbar.tsx
+index fa94dd4..5ce90e5 100644
+--- a/src/pages/editor-page/top-navbar/top-navbar.tsx
++++ b/src/pages/editor-page/top-navbar/top-navbar.tsx
+@@ -1,4 +1,4 @@
+-import React, { useCallback } from 'react';
++import React from 'react';
+ import ChartDBLogo from '@/assets/logo-light.png';
+ import ChartDBDarkLogo from '@/assets/logo-dark.png';
+ import { useTheme } from '@/hooks/use-theme';
+@@ -12,17 +12,6 @@ export interface TopNavbarProps {}
+ export const TopNavbar: React.FC<TopNavbarProps> = () => {
+     const { effectiveTheme } = useTheme();
+ 
+-    const renderStars = useCallback(() => {
+-        return (
+-            <iframe
+-                src={`https://ghbtns.com/github-btn.html?user=chartdb&repo=chartdb&type=star&size=large&text=false`}
+-                width="40"
+-                height="30"
+-                title="GitHub"
+-            ></iframe>
+-        );
+-    }, []);
+-
+     return (
+         <nav className="flex flex-col justify-between border-b px-3 md:h-12 md:flex-row md:items-center md:px-4">
+             <div className="flex flex-1 flex-col justify-between gap-x-1 md:flex-row md:justify-normal">
+@@ -48,7 +37,6 @@ export const TopNavbar: React.FC<TopNavbarProps> = () => {
+             <DiagramName />
+             <div className="hidden flex-1 items-center justify-end gap-2 sm:flex">
+                 <LastSaved />
+-                {renderStars()}
+                 <LanguageNav />
+             </div>
+         </nav>
+diff --git a/src/pages/editor-page/use-diagram-loader.tsx b/src/pages/editor-page/use-diagram-loader.tsx
+index 4848290..b6a3d69 100644
+--- a/src/pages/editor-page/use-diagram-loader.tsx
++++ b/src/pages/editor-page/use-diagram-loader.tsx
+@@ -5,6 +5,7 @@ import { useFullScreenLoader } from '@/hooks/use-full-screen-spinner';
+ import { useRedoUndoStack } from '@/hooks/use-redo-undo-stack';
+ import { useStorage } from '@/hooks/use-storage';
+ import type { Diagram } from '@/lib/domain/diagram';
++import { fetchDiagram } from '@/live/live-client';
+ import { useEffect, useRef, useState } from 'react';
+ import { useNavigate, useParams } from 'react-router-dom';
+ 
+@@ -17,7 +18,7 @@ export const useDiagramLoader = () => {
+     const { showLoader, hideLoader } = useFullScreenLoader();
+     const { openCreateDiagramDialog, openOpenDiagramDialog } = useDialog();
+     const navigate = useNavigate();
+-    const { listDiagrams } = useStorage();
++    const { listDiagrams, addDiagram, deleteDiagram } = useStorage();
+ 
+     const currentDiagramLoadingRef = useRef<string | undefined>(undefined);
+ 
+@@ -31,6 +32,19 @@ export const useDiagramLoader = () => {
+         }
+ 
+         const loadDefaultDiagram = async () => {
++            // The watched database is the diagram: refresh it, then open it.
++            const live = await fetchDiagram();
++            if (live) {
++                await deleteDiagram(live.id);
++                await addDiagram({ diagram: live });
++                if (diagramId !== live.id) {
++                    navigate(`/diagrams/${live.id}`, { replace: true });
++                    return;
++                }
++            } else {
++                // Nothing connected yet: the live panel explains what to do.
++                return;
++            }
+             if (diagramId) {
+                 setInitialDiagram(undefined);
+                 showLoader();
+@@ -79,6 +93,8 @@ export const useDiagramLoader = () => {
+         config,
+         navigate,
+         listDiagrams,
++        addDiagram,
++        deleteDiagram,
+         loadDiagram,
+         resetRedoStack,
+         resetUndoStack,
+diff --git a/src/router.tsx b/src/router.tsx
+index 37c7bf1..566955b 100644
+--- a/src/router.tsx
++++ b/src/router.tsx
+@@ -1,9 +1,6 @@
+ import React from 'react';
+ import type { RouteObject } from 'react-router-dom';
+ import { createBrowserRouter } from 'react-router-dom';
+-import type { TemplatePageLoaderData } from './pages/template-page/template-page';
+-import type { TemplatesPageLoaderData } from './pages/templates-page/templates-page';
+-import { getTemplatesAndAllTags } from './templates-data/template-utils';
+ 
+ const routes: RouteObject[] = [
+     ...['', 'diagrams/:diagramId'].map((path) => ({
+@@ -17,118 +14,6 @@ const routes: RouteObject[] = [
+             };
+         },
+     })),
+-    {
+-        path: 'examples',
+-        async lazy() {
+-            const { ExamplesPage } =
+-                await import('./pages/examples-page/examples-page');
+-            return {
+-                element: <ExamplesPage />,
+-            };
+-        },
+-    },
+-    {
+-        id: 'templates',
+-        path: 'templates',
+-        async lazy() {
+-            const { TemplatesPage } =
+-                await import('./pages/templates-page/templates-page');
+-            return {
+-                element: <TemplatesPage />,
+-            };
+-        },
+-
+-        loader: async (): Promise<TemplatesPageLoaderData> => {
+-            const { tags, templates } = await getTemplatesAndAllTags();
+-
+-            return {
+-                allTags: tags,
+-                templates,
+-            };
+-        },
+-    },
+-    {
+-        id: 'templates_featured',
+-        path: 'templates/featured',
+-        async lazy() {
+-            const { TemplatesPage } =
+-                await import('./pages/templates-page/templates-page');
+-            return {
+-                element: <TemplatesPage />,
+-            };
+-        },
+-        loader: async (): Promise<TemplatesPageLoaderData> => {
+-            const { tags, templates } = await getTemplatesAndAllTags({
+-                featured: true,
+-            });
+-
+-            return {
+-                allTags: tags,
+-                templates,
+-            };
+-        },
+-    },
+-    {
+-        id: 'templates_tags',
+-        path: 'templates/tags/:tag',
+-        async lazy() {
+-            const { TemplatesPage } =
+-                await import('./pages/templates-page/templates-page');
+-            return {
+-                element: <TemplatesPage />,
+-            };
+-        },
+-        loader: async ({ params }): Promise<TemplatesPageLoaderData> => {
+-            const { tags, templates } = await getTemplatesAndAllTags({
+-                tag: params.tag?.replace(/-/g, ' '),
+-            });
+-
+-            return {
+-                allTags: tags,
+-                templates,
+-            };
+-        },
+-    },
+-    {
+-        id: 'templates_templateSlug',
+-        path: 'templates/:templateSlug',
+-        async lazy() {
+-            const { TemplatePage } =
+-                await import('./pages/template-page/template-page');
+-            return {
+-                element: <TemplatePage />,
+-            };
+-        },
+-        loader: async ({ params }): Promise<TemplatePageLoaderData> => {
+-            const { templates } =
+-                await import('./templates-data/templates-data');
+-            return {
+-                template: templates.find(
+-                    (template) => template.slug === params.templateSlug
+-                ),
+-            };
+-        },
+-    },
+-    {
+-        id: 'templates_load',
+-        path: 'templates/clone/:templateSlug',
+-        async lazy() {
+-            const { CloneTemplatePage } =
+-                await import('./pages/clone-template-page/clone-template-page');
+-            return {
+-                element: <CloneTemplatePage />,
+-            };
+-        },
+-        loader: async ({ params }) => {
+-            const { templates } =
+-                await import('./templates-data/templates-data');
+-            return {
+-                template: templates.find(
+-                    (template) => template.slug === params.templateSlug
+-                ),
+-            };
+-        },
+-    },
+     {
+         path: '*',
+         async lazy() {
+diff --git a/vite.config.ts b/vite.config.ts
+index 5dc22bc..e8f0b50 100644
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -8,10 +8,10 @@ import UnpluginInjectPreload from 'unplugin-inject-preload/vite';
+ export default defineConfig({
+     plugins: [
+         react(),
+-        visualizer({
+-            filename: './stats/stats.html',
+-            open: false,
+-        }),
++        // Costs gigabytes of memory, so only when asked for.
++        ...(process.env.STATS
++            ? [visualizer({ filename: './stats/stats.html', open: false })]
++            : []),
+         UnpluginInjectPreload({
+             files: [
+                 {
+@@ -31,6 +31,7 @@ export default defineConfig({
+         },
+     },
+     build: {
++        reportCompressedSize: false,
+         rollupOptions: {
+             external: (id) => /__test__/.test(id),
+             output: {

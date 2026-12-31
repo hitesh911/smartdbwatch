@@ -1,0 +1,6 @@
+{
+  "name": "schemawatch",
+  "description": "See and review what AI does to your database",
+  "owner": { "name": "Hitesh" },
+  "plugins": [{ "name": "schemawatch", "source": "./plugin", "description": "Live ChartDB diagram, change log and reviewer agent for your database while an AI agent codes." }]
+}

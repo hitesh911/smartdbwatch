@@ -1,0 +1,44 @@
+// End-to-end check on a throwaway SQLite project: node test.mjs
+import { execFileSync } from 'node:child_process';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+const bin = path.resolve(import.meta.dirname, '../plugin/dist/schemawatch.mjs');
+const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sw-')));
+const env = { ...process.env, CLAUDE_PROJECT_DIR: root };
+const sw = (args, input = '') => execFileSync('node', ['--no-warnings', bin, ...args], { cwd: root, env, input, encoding: 'utf8' });
+const hook = (e, v = {}) => { const o = sw(['hook', e], JSON.stringify(v)); return o ? JSON.parse(o) : null; };
+const bash = (command) => ({ hook_event_name: 'PostToolUse', tool_name: 'Bash', tool_input: { command } });
+execFileSync('git', ['init', '-q', root]);
+fs.mkdirSync(path.join(root, 'app')); fs.mkdirSync(path.join(root, 'migrations'));
+fs.writeFileSync(path.join(root, '.env'), 'DB_CONNECTION=sqlite\nDB_DATABASE=app.sqlite\n');
+fs.writeFileSync(path.join(root, 'app/Customer.js'), 'db.customers.select("phone")');
+const db = new DatabaseSync(path.join(root, 'app.sqlite'));
+db.exec('create table customers(id integer primary key, name text not null, phone text)');
+try {
+    assert.equal(hook('start'), null, 'silent before connecting');
+    assert.match(sw(['connect']), /Connected to sqlite: app\.sqlite: 1 tables/);
+    assert.match(hook('start').hookSpecificOutput.additionalContext, /watching this project/);
+    assert.equal(hook('post', bash('ls')), null, 'silent when nothing changed');
+    db.exec('alter table customers drop column phone; create table bills(id integer primary key, customer_id integer not null references customers(id), total float not null)');
+    const msg = hook('post', bash('migrate')).hookSpecificOutput.additionalContext;
+    for (const want of [/New table bills/, /Code still uses customers\.phone/, /bills\.total stores money as float/, /db-reviewer/]) assert.match(msg, want);
+    const port = JSON.parse(fs.readFileSync(path.join(root, '.schemawatch/daemon.json'))).port;
+    const post = (u, b, h = {}) => fetch(`http://127.0.0.1:${port}/api/${u}`, { method: 'POST', headers: { 'content-type': 'application/json', ...h }, body: JSON.stringify(b) });
+    assert.equal((await post('settings', { enabled: false }, { origin: 'http://evil.example' })).status, 403, 'other sites are refused');
+    assert.equal(hook('stop').decision, 'block', 'asks for the report and review once');
+    assert.equal(hook('stop'), null, 'and does not nag');
+    await post('decide', { changeId: 'c0001', action: 'undo' });
+    assert.match(hook('prompt').hookSpecificOutput.additionalContext, /UNDONE/);
+    assert.equal(hook('prompt'), null, 'feedback is delivered once');
+    fs.writeFileSync(path.join(root, 'migrations/2_drop.php'), "function up(){ $t->dropColumn('name'); } function down(){ Schema::dropIfExists('x'); }");
+    assert.equal(hook('pre', bash('php artisan migrate')).hookSpecificOutput.permissionDecision, 'ask');
+    assert.equal(hook('pre', bash('php artisan migrate --pretend')), null);
+    assert.equal(hook('pre', bash('php artisan migrate:fresh')).hookSpecificOutput.permissionDecision, 'ask');
+    console.log('All checks passed');
+} finally {
+    sw(['stop']); db.close(); fs.rmSync(root, { recursive: true, force: true });
+}
