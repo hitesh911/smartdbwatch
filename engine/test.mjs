@@ -38,7 +38,23 @@ try {
     assert.equal(hook('pre', bash('php artisan migrate')).hookSpecificOutput.permissionDecision, 'ask');
     assert.equal(hook('pre', bash('php artisan migrate --pretend')), null);
     assert.equal(hook('pre', bash('php artisan migrate:fresh')).hookSpecificOutput.permissionDecision, 'ask');
+} finally {
+    sw(['stop']); db.close(); try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }); } catch (e) { console.warn(`cleanup: ${e.code} ${root}`); }
+}
+
+// A prefixed variable with a SQLAlchemy driver in the scheme, next to a test database that must not be offered.
+const root2 = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sw-')));
+const sw2 = (args) => execFileSync('node', ['--no-warnings', bin, ...args], { cwd: root2, env: { ...process.env, CLAUDE_PROJECT_DIR: root2 }, encoding: 'utf8' });
+execFileSync('git', ['init', '-q', root2]);
+fs.writeFileSync(path.join(root2, '.env'), 'MCP_HUB_DATABASE_URL=sqlite+aiosqlite:///./hub.db\nTEST_DATABASE_URL=sqlite:///./test.db\nREDIS_URL=redis://localhost:6379\n');
+const db2 = new DatabaseSync(path.join(root2, 'hub.db'));
+db2.exec('create table servers(id integer primary key)');
+try {
+    assert.match(sw2(['connect']), /Connected to sqlite: hub\.db: 1 tables/);
+    sw2(['stop']);
+    fs.rmSync(path.join(root2, '.schemawatch'), { recursive: true });
+    assert.match(sw2(['connect', '--env-var', 'MCP_HUB_DATABASE_URL']), /Connected to sqlite: hub\.db/, 'the named variable is read from .env');
     console.log('All checks passed');
 } finally {
-    sw(['stop']); db.close(); fs.rmSync(root, { recursive: true, force: true });
+    sw2(['stop']); db2.close(); try { fs.rmSync(root2, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }); } catch (e) { console.warn(`cleanup: ${e.code} ${root2}`); }
 }

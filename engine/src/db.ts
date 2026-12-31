@@ -49,10 +49,13 @@ const engineOf = (s?: string): Engine | undefined => {
 };
 
 export function targetFromUrl(url: string, origin: string, baseDir: string): Target | undefined {
+    // SQLAlchemy and friends name the driver in the scheme: postgresql+asyncpg://, mysql+pymysql://, sqlite+aiosqlite:///
+    url = url.trim().replace(/^([a-z][a-z0-9]*)\+[a-z0-9_]+:/i, '$1:');
     const engine = engineOf(url);
     if (!engine) return undefined;
     if (engine === 'sqlite') {
-        const p = url.replace(/^(sqlite|file):(\/\/)?/, '').replace(/\?.*$/, '');
+        // sqlite:///app.db is relative (SQLAlchemy), sqlite:////abs/app.db and sqlite:///C:/app.db are absolute.
+        const p = url.replace(/^sqlite:\/\/\//i, '').replace(/^(sqlite|file):(\/\/)?/i, '').replace(/\?.*$/, '');
         return { engine, database: path.resolve(baseDir, p), origin };
     }
     let u: URL;
@@ -68,28 +71,36 @@ export function targetFromUrl(url: string, origin: string, baseDir: string): Tar
         user: decodeURIComponent(u.username),
         password: decodeURIComponent(u.password),
         database: decodeURIComponent(u.pathname.slice(1)),
-        ssl: /sslmode=(require|verify)/.test(u.search),
+        ssl: /(sslmode|ssl)=(require|verify|true)/i.test(u.search),
         origin,
     };
 }
 
-function targetFromEnv(env: Record<string, string>, file: string, root: string): Target | undefined {
+/** DATABASE_URL, DB_URL, POSTGRES_URL, and prefixed names such as MCP_HUB_DATABASE_URL or APP_DB_DSN. */
+const URL_KEY = /(^|_)(DATABASE|DB|POSTGRES|POSTGRESQL|PG|MYSQL|MARIADB|SQLITE)_(URL|URI|DSN)$/i;
+const SIDE_KEY = /(^|_)(TEST|TESTING|SHADOW)_/i;
+
+function targetsFromEnv(env: Record<string, string>, file: string, root: string): Target[] {
     const dir = path.dirname(file);
     const rel = path.relative(root, file) || '.env';
-    const url = env.DATABASE_URL || env.DB_URL || env.POSTGRES_URL || env.MYSQL_URL;
-    if (url) {
-        const t = targetFromUrl(url, rel, dir);
-        if (t) return { ...t, envFile: rel };
+    const out: Target[] = [];
+    for (const [key, value] of Object.entries(env)) {
+        if (!URL_KEY.test(key) || !value) continue;
+        const t = targetFromUrl(value, rel, dir);
+        if (t) out.push({ ...t, envFile: rel, envVar: key });
     }
+    const main = out.filter((t) => !SIDE_KEY.test(t.envVar!));
+    if (main.length) return main; // a test or shadow database is only offered when it is all there is
+    if (out.length) return out;
     const engine = engineOf(env.DB_CONNECTION || env.DB_ENGINE || env.DB_DRIVER || env.DB_DIALECT);
-    if (!engine) return undefined;
+    if (!engine) return [];
     if (engine === 'sqlite') {
         const p = env.DB_DATABASE || 'database/database.sqlite';
-        return { engine, database: path.resolve(dir, p), origin: rel, envFile: rel };
+        return [{ engine, database: path.resolve(dir, p), origin: rel, envFile: rel }];
     }
     const database = env.DB_DATABASE || env.DB_NAME;
-    if (!database) return undefined;
-    return {
+    if (!database) return [];
+    return [{
         engine,
         host: env.DB_HOST || '127.0.0.1',
         port: env.DB_PORT ? Number(env.DB_PORT) : undefined,
@@ -98,7 +109,7 @@ function targetFromEnv(env: Record<string, string>, file: string, root: string):
         database,
         origin: rel,
         envFile: rel,
-    };
+    }];
 }
 
 /** Finds database settings in the project's own .env files (root and two levels down). */
@@ -115,8 +126,8 @@ export function detectTargets(root: string): Target[] {
             if (!entries.some((e) => e.name === name && !e.isDirectory())) continue;
             const file = path.join(dir, name);
             try {
-                const t = targetFromEnv(parseEnv(fs.readFileSync(file, 'utf8')), file, root);
-                if (t && !found.some((f) => label(f) === label(t))) found.push(t);
+                for (const t of targetsFromEnv(parseEnv(fs.readFileSync(file, 'utf8')), file, root))
+                    if (!found.some((f) => label(f) === label(t))) found.push(t);
             } catch {
                 /* unreadable file */
             }

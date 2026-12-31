@@ -27,7 +27,7 @@ async function main() {
     if (cmd === 'connect') {
         const s = await call(root, 'POST', '/api/connect', { envFile: opt('env-file'), envVar: opt('env-var'), url: opt('url'), allowRemote: args.includes('--allow-remote') });
         if (s.status === 'connected') console.log(`Connected to ${s.database}: ${s.tables} tables, ${s.relationships} links.\nPanel: ${url()}`);
-        else { console.log(s.message ?? s.error ?? s.status); s.choices?.forEach((c: any) => console.log(`  --env-file ${c.envFile}   ${c.database}${c.local ? '' : '   (not local: add --allow-remote)'}`)); process.exitCode = 1; }
+        else { console.log(s.message ?? s.error ?? s.status); s.choices?.forEach((c: any) => console.log(`  --env-file ${c.envFile}${c.envVar ? ` --env-var ${c.envVar}` : ''}   ${c.database}${c.local ? '' : '   (not local: add --allow-remote)'}`)); process.exitCode = 1; }
     } else if (cmd === 'reviewer' || cmd === 'guard') {
         const v = args[1];
         const body = cmd === 'guard' ? { guard: v === 'on' } : v === 'on' || v === 'off' ? { enabled: v === 'on' } : v === 'gate' || v === 'strict' || v === 'advise' ? { mode: v === 'advise' ? v : 'gate', enabled: true } : {};
