@@ -98,9 +98,26 @@ export interface ProjectContext {
     conventions?: { tenantColumn?: string | null; moneyType?: string; notes?: string[] };
     updatedAt?: string;
 }
+/** Names of the variables that hold each part of the address. Names only: the values stay in the .env file. */
+export interface EnvFields {
+    engine: 'postgresql' | 'mysql' | 'sqlite';
+    host?: string;
+    port?: string;
+    user?: string;
+    password?: string;
+    database: string;
+}
+export interface Connection {
+    envFile?: string;
+    /** A variable that holds the whole address. */
+    envVar?: string;
+    /** Separate variables for host, port, user, password and database. */
+    fields?: EnvFields;
+    allowRemote?: boolean;
+}
 export interface Config {
     name?: string;
-    connection?: { envFile?: string; envVar?: string; allowRemote?: boolean };
+    connection?: Connection;
     reviewer: { enabled: boolean; mode: 'advise' | 'gate'; levels: Record<Level, boolean> };
     /** Ask before commands that destroy tables, columns or rows. */
     guard: boolean;

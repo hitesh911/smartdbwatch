@@ -2,17 +2,21 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { detectTargets, introspect, isLocal, label, targetFromUrl, type Target } from './db';
+import { detectTargets, introspect, isLocal, label, listSettings, resolveConnection, targetFromUrl, type Target } from './db';
 import { describe, diffItems, neighbours, toSnapshot, undoPlan } from './schema';
 import { runRules } from './rules';
 import { findUsages, gitInfo, Store } from './project';
-import type { Change, Finding, Level, ProjectContext, Severity, Snapshot } from './types';
+import type { Change, Connection, Finding, Level, ProjectContext, Severity, Snapshot } from './types';
 import { reviewInstructions } from './reviewer';
 
-export const VERSION = '0.1.1';
+export const VERSION = '0.1.2';
 const UI = process.env.SCHEMAWATCH_UI ?? path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 
 class HttpError extends Error { constructor(readonly status: number, m: string) { super(m); } }
+
+const describeConnection = (c: Connection) =>
+    [c.envVar, c.fields && `variables ${Object.entries(c.fields).filter(([k]) => k !== 'engine').map(([, v]) => v).join(', ')}`, c.envFile && `in ${c.envFile}`].filter(Boolean).join(' ');
+const NOT_FOUND_HELP = 'Find out which settings the app really uses: read the code that opens its database connection (config or settings files, ORM setup, docker-compose), and call list_database_settings to see the variable names (values are hidden). Then call connect_database again with envVar for a variable that holds the whole address, or with fields for separate host, port, user, password and database variables. Pass names, never values.';
 
 export async function startDaemon(root: string) {
     const store = new Store(root);
@@ -33,12 +37,8 @@ export async function startDaemon(root: string) {
     };
 
     const resolveTarget = (): Target | undefined => {
-        const c = store.config.connection;
         if (store.localUrl) return targetFromUrl(store.localUrl, 'local.json', root);
-        if (c?.envVar && process.env[c.envVar]) { const t = targetFromUrl(process.env[c.envVar]!, `$${c.envVar}`, root); if (t) return { ...t, envVar: c.envVar }; }
-        // The variable usually lives in a .env file, not in this process's environment.
-        if (c?.envFile || c?.envVar) return detectTargets(root).find((t) => (!c.envFile || t.envFile === c.envFile) && (!c.envVar || t.envVar === c.envVar));
-        return undefined;
+        return resolveConnection(root, store.config.connection ?? {});
     };
 
     const take = async (t: Target, id: string): Promise<Snapshot> => {
@@ -53,7 +53,7 @@ export async function startDaemon(root: string) {
             if (!target) {
                 const c = store.config.connection;
                 status = 'not connected';
-                error = c?.envVar || c?.envFile ? `No usable database address found for ${[c.envVar, c.envFile].filter(Boolean).join(' in ')}. Supported: postgres://, postgresql+driver://, mysql://, mariadb://, sqlite:.` : undefined;
+                error = c?.envVar || c?.envFile || c?.fields ? `The saved settings (${describeConnection(c)}) no longer give a usable database address. Call list_database_settings and connect again.` : undefined;
                 return;
             }
             if (!isLocal(target) && !store.config.connection?.allowRemote) { status = 'needs approval'; error = `${label(target)} is not a local database.`; return; }
@@ -141,21 +141,28 @@ export async function startDaemon(root: string) {
         'GET /api/change': (_b, q) => { const c = need(q.get('id')); return { change: row(c), before: store.snapshot(c.before)?.diagram, after: store.snapshot(c.after)?.diagram }; },
         'GET /api/brief': (_b, q) => brief(need(q.get('id') ?? store.changes()[0]?.id)),
         'GET /api/context': () => store.context ?? {},
+        'GET /api/candidates': () => listSettings(root),
         'POST /api/connect': async (b) => {
             const cfg = store.config, found = detectTargets(root);
             if (b.url) { if (!targetFromUrl(b.url, 'local.json', root)) throw new HttpError(400, 'Use a postgres://, mysql:// or sqlite: address'); store.saveLocalUrl(b.url); }
             else {
-                const matches = found.filter((t) => (!b.envFile || t.envFile === b.envFile) && (!b.envVar || t.envVar === b.envVar));
-                const pick = matches.length === 1 ? matches[0] : undefined;
-                const envFile = b.envFile ?? pick?.envFile, envVar = b.envVar ?? pick?.envVar;
-                if (!pick && !(b.envVar && process.env[b.envVar])) {
-                    const choices = matches.length ? matches : found;
-                    return { ...state(), message: matches.length > 1 ? 'Several databases found. Ask the user which one, then call again with its envFile and envVar.'
-                        : b.envVar || b.envFile ? `No database address found for ${[b.envVar, b.envFile].filter(Boolean).join(' in ')}.${choices.length ? ' Pick one of the choices.' : ' Have the user run "schemawatch connect --url ..." themselves.'}`
-                        : 'No database settings found in .env files. Pass envVar, or have the user run "schemawatch connect --url ..." themselves.' };
+                const envFile = typeof b.envFile === 'string' && b.envFile ? b.envFile.replace(/\\/g, '/').replace(/^\.\//, '') : undefined;
+                let conn: Connection | undefined;
+                if (b.fields) {
+                    // The model read the code and names the variables that make up the address.
+                    if (!['postgresql', 'mysql', 'sqlite'].includes(b.fields.engine) || typeof b.fields.database !== 'string') throw new HttpError(400, 'fields needs engine (postgresql, mysql or sqlite) and database');
+                    conn = { envFile, fields: b.fields };
+                } else if (b.envVar) {
+                    conn = { envFile, envVar: String(b.envVar) };
+                } else {
+                    const matches = found.filter((t) => !envFile || t.envFile === envFile);
+                    if (matches.length !== 1) return { ...state(), message: matches.length > 1 ? 'Several databases found. If the code shows which one the app uses, pick that one; otherwise ask the user. Then call again with its envFile and envVar.' : `No database address found in the .env values. ${NOT_FOUND_HELP}` };
+                    conn = { envFile: matches[0].envFile, envVar: matches[0].envVar };
                 }
+                const t = resolveConnection(root, conn);
+                if (!t) return { ...state(), message: `${describeConnection(conn)} does not give a usable database address. ${NOT_FOUND_HELP} If nothing works, have the user run "schemawatch connect --url ..." in their own terminal.` };
                 store.clearLocalUrl();
-                cfg.connection = { envFile, envVar };
+                cfg.connection = { ...conn, envFile: conn.envFile ?? t.envFile };
             }
             cfg.connection = { ...cfg.connection, allowRemote: !!b.allowRemote };
             if (b.name) cfg.name = String(b.name);

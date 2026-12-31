@@ -42,18 +42,26 @@ try {
     sw(['stop']); db.close(); try { fs.rmSync(root, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }); } catch (e) { console.warn(`cleanup: ${e.code} ${root}`); }
 }
 
-// A prefixed variable with a SQLAlchemy driver in the scheme, next to a test database that must not be offered.
+// Found by its value, not its name: an odd variable name with a SQLAlchemy driver in the scheme,
+// next to a test database that must not be offered and a secret that must never be returned.
 const root2 = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'sw-')));
 const sw2 = (args) => execFileSync('node', ['--no-warnings', bin, ...args], { cwd: root2, env: { ...process.env, CLAUDE_PROJECT_DIR: root2 }, encoding: 'utf8' });
 execFileSync('git', ['init', '-q', root2]);
-fs.writeFileSync(path.join(root2, '.env'), 'MCP_HUB_DATABASE_URL=sqlite+aiosqlite:///./hub.db\nTEST_DATABASE_URL=sqlite:///./test.db\nREDIS_URL=redis://localhost:6379\n');
+fs.writeFileSync(path.join(root2, '.env'), 'HUB_STORE=sqlite+aiosqlite:///./hub.db\nTEST_DATABASE_URL=sqlite:///./test.db\nREDIS_URL=redis://localhost:6379\nHUB_DB_FILE=hub.db\nHUB_SECRET=s3cr3t-value\n');
 const db2 = new DatabaseSync(path.join(root2, 'hub.db'));
 db2.exec('create table servers(id integer primary key)');
 try {
-    assert.match(sw2(['connect']), /Connected to sqlite: hub\.db: 1 tables/);
-    sw2(['stop']);
-    fs.rmSync(path.join(root2, '.schemawatch'), { recursive: true });
-    assert.match(sw2(['connect', '--env-var', 'MCP_HUB_DATABASE_URL']), /Connected to sqlite: hub\.db/, 'the named variable is read from .env');
+    assert.match(sw2(['connect']), /Connected to sqlite: hub\.db: 1 tables/, 'any variable whose value is an address');
+    const api = async (m, u, b) => { const port = JSON.parse(fs.readFileSync(path.join(root2, '.schemawatch/daemon.json'))).port; return (await fetch(`http://127.0.0.1:${port}/api/${u}`, { method: m, headers: b ? { 'content-type': 'application/json' } : {}, body: b && JSON.stringify(b) })).json(); };
+    const list = await api('GET', 'candidates');
+    assert.deepEqual(list.databases.map((d) => d.envVar), ['HUB_STORE'], 'the test database is left out');
+    assert.ok(list.files[0].variables.includes('HUB_SECRET') && !JSON.stringify(list).includes('s3cr3t'), 'names are listed, values never');
+    const byFields = await api('POST', 'connect', { fields: { engine: 'sqlite', database: 'HUB_DB_FILE' } });
+    assert.equal(byFields.status, 'connected'); assert.equal(byFields.database, 'sqlite: hub.db', 'separate variables named by the model');
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root2, '.schemawatch/config.json'))).connection.fields, { engine: 'sqlite', database: 'HUB_DB_FILE' });
+    assert.match((await api('POST', 'connect', { envVar: 'NOPE' })).message, /list_database_settings/, 'a wrong name says what to do');
+    assert.match((await api('POST', 'connect', { envFile: '../../outside/.env', envVar: 'HUB_STORE' })).message, /does not give/, 'only the project\'s own .env files are read');
+    assert.match(sw2(['connect', '--env-var', 'HUB_STORE']), /Connected to sqlite: hub\.db/, 'the named variable is read from .env');
     const info = path.join(root2, '.schemawatch/daemon.json'), old = JSON.parse(fs.readFileSync(info));
     fs.writeFileSync(info, JSON.stringify({ ...old, version: '0.0.0' }));
     sw2(['status']);

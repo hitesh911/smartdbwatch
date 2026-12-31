@@ -13,7 +13,7 @@ Unzip this folder somewhere permanent, then inside Claude Code:
     /plugin marketplace add /path/to/schemawatch
     /plugin install schemawatch@schemawatch
 
-Restart Claude Code in your project and run `/schemawatch:connect`. It reads the project's `.env` (Laravel `DB_*` names or `DATABASE_URL`, up to two folders down, so `backend/.env` works), saves the project's business rules for the reviewer, and gives you the diagram address.
+Restart Claude Code in your project and run `/schemawatch:connect`. It looks at every value in the project's `.env` files (up to two folders down, so `backend/.env` works) for a database address, whatever the variable is called, and also reads Laravel `DB_*` settings. If that is not enough, Claude reads the code that opens the connection and tells SchemaWatch which variables to use, by name only, so the password never enters the chat. It then saves the project's business rules for the reviewer, and gives you the diagram address.
 
 | Command | What it does |
 | --- | --- |

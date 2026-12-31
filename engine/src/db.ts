@@ -7,6 +7,7 @@ import { mariaDBQuery } from '@/lib/data/import-metadata/scripts/maria-script';
 import { getSQLiteQuery } from '@/lib/data/import-metadata/scripts/sqlite-script';
 import { DatabaseType } from '@/lib/domain/database-type';
 import type { DatabaseMetadata } from '@/lib/data/import-metadata/metadata-types/database-metadata';
+import type { Connection, EnvFields } from './types';
 import pg from 'pg';
 import mysql from 'mysql2/promise';
 
@@ -76,16 +77,16 @@ export function targetFromUrl(url: string, origin: string, baseDir: string): Tar
     };
 }
 
-/** DATABASE_URL, DB_URL, POSTGRES_URL, and prefixed names such as MCP_HUB_DATABASE_URL or APP_DB_DSN. */
-const URL_KEY = /(^|_)(DATABASE|DB|POSTGRES|POSTGRESQL|PG|MYSQL|MARIADB|SQLITE)_(URL|URI|DSN)$/i;
 const SIDE_KEY = /(^|_)(TEST|TESTING|SHADOW)_/i;
 
-function targetsFromEnv(env: Record<string, string>, file: string, root: string): Target[] {
-    const dir = path.dirname(file);
-    const rel = path.relative(root, file) || '.env';
+/** Judged by the value, not the name: anything that reads as a database address counts, whatever it is called. */
+const looksLikeAddress = (v: string) =>
+    /^[a-z][a-z0-9]*(\+[a-z0-9_]+)?:\/\/./i.test(v) || /^sqlite(\+[a-z0-9_]+)?:/i.test(v) || /^file:.+\.(db|sqlite3?)(\?.*)?$/i.test(v);
+
+function targetsFromEnv(env: Record<string, string>, rel: string, dir: string): Target[] {
     const out: Target[] = [];
     for (const [key, value] of Object.entries(env)) {
-        if (!URL_KEY.test(key) || !value) continue;
+        if (!value || !looksLikeAddress(value)) continue;
         const t = targetFromUrl(value, rel, dir);
         if (t) out.push({ ...t, envFile: rel, envVar: key });
     }
@@ -112,9 +113,12 @@ function targetsFromEnv(env: Record<string, string>, file: string, root: string)
     }];
 }
 
-/** Finds database settings in the project's own .env files (root and two levels down). */
-export function detectTargets(root: string): Target[] {
-    const found: Target[] = [];
+const ENV_NAMES = ['.env', '.env.local', '.env.development', '.env.development.local', '.env.dev'];
+const rel = (p: string) => path.normalize(p).replace(/\\/g, '/').replace(/^\.\//, '');
+
+/** The project's .env files (root and two levels down), as paths relative to the root with forward slashes. */
+export function envFiles(root: string): string[] {
+    const out: string[] = [];
     const visit = (dir: string, depth: number) => {
         let entries: fs.Dirent[] = [];
         try {
@@ -122,22 +126,82 @@ export function detectTargets(root: string): Target[] {
         } catch {
             return;
         }
-        for (const name of ['.env', '.env.local', '.env.development']) {
-            if (!entries.some((e) => e.name === name && !e.isDirectory())) continue;
-            const file = path.join(dir, name);
-            try {
-                for (const t of targetsFromEnv(parseEnv(fs.readFileSync(file, 'utf8')), file, root))
-                    if (!found.some((f) => label(f) === label(t))) found.push(t);
-            } catch {
-                /* unreadable file */
-            }
-        }
+        for (const name of ENV_NAMES) if (entries.some((e) => e.name === name && e.isFile())) out.push(rel(path.relative(root, path.join(dir, name))));
         if (depth >= 2) return;
         for (const e of entries)
             if (e.isDirectory() && !SKIP.has(e.name) && !e.name.startsWith('.')) visit(path.join(dir, e.name), depth + 1);
     };
     visit(root, 0);
+    return out;
+}
+
+/** Reads one of the project's own .env files. Any other path, even one a model asked for, reads as empty. */
+export function readEnv(root: string, file: string): Record<string, string> {
+    const r = rel(file);
+    if (!envFiles(root).includes(r)) return {};
+    try {
+        return parseEnv(fs.readFileSync(path.join(root, r), 'utf8'));
+    } catch {
+        return {};
+    }
+}
+
+/** Finds database settings in the project's own .env files. */
+export function detectTargets(root: string): Target[] {
+    const found: Target[] = [];
+    for (const f of envFiles(root))
+        for (const t of targetsFromEnv(readEnv(root, f), f, path.dirname(path.join(root, f))))
+            if (!found.some((x) => label(x) === label(t))) found.push(t);
     return found;
+}
+
+/** For the model: every candidate and every variable name, never a value. */
+export const listSettings = (root: string) => ({
+    databases: detectTargets(root).map((t) => ({ envFile: t.envFile, envVar: t.envVar, database: label(t), local: isLocal(t) })),
+    files: envFiles(root).map((f) => ({ envFile: f, variables: Object.keys(readEnv(root, f)) })),
+});
+
+const DEFAULT_PORT: Record<Engine, number | undefined> = { postgresql: 5432, mysql: 3306, sqlite: undefined };
+
+/** Builds a target from variable names the model found in the code; the values are read here, never sent back. */
+export function targetFromFields(env: Record<string, string | undefined>, f: EnvFields, origin: string, baseDir: string): Target | undefined {
+    const v = (k?: string) => (k ? env[k] : undefined);
+    const database = v(f.database);
+    if (!database) return undefined;
+    if (f.engine === 'sqlite') return { engine: 'sqlite', database: path.resolve(baseDir, database), origin };
+    const port = Number(v(f.port));
+    return {
+        engine: f.engine,
+        host: v(f.host) || '127.0.0.1',
+        port: Number.isInteger(port) && port > 0 ? port : DEFAULT_PORT[f.engine],
+        user: v(f.user),
+        password: v(f.password) ?? '',
+        database,
+        origin,
+    };
+}
+
+/** Turns a saved connection (which file, which variable or variables) into a target, reading the values fresh each time. */
+export function resolveConnection(root: string, c: Connection): Target | undefined {
+    const files = c.envFile ? [rel(c.envFile)] : envFiles(root);
+    const dirOf = (f: string) => path.dirname(path.join(root, f));
+    if (c.fields) {
+        const f = files.find((x) => readEnv(root, x)[c.fields!.database] !== undefined) ?? (c.envFile ? rel(c.envFile) : undefined);
+        const t = targetFromFields({ ...process.env, ...(f ? readEnv(root, f) : {}) }, c.fields, f ?? 'environment', f ? dirOf(f) : root);
+        return t && { ...t, envFile: f };
+    }
+    if (c.envVar) {
+        for (const f of files) {
+            const value = readEnv(root, f)[c.envVar];
+            const t = value ? targetFromUrl(value, f, dirOf(f)) : undefined;
+            if (t) return { ...t, envFile: f, envVar: c.envVar };
+        }
+        const value = process.env[c.envVar];
+        const t = value ? targetFromUrl(value, `$${c.envVar}`, root) : undefined;
+        return t && { ...t, envVar: c.envVar };
+    }
+    if (c.envFile) return detectTargets(root).find((t) => t.envFile === rel(c.envFile!));
+    return undefined;
 }
 
 /** Safe to show to people and models: no user name or password. */

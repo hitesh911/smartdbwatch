@@ -12,7 +12,7 @@ export async function mcp(root: string) {
 - After any migration or DDL: check_changes, then report_change with the feature and the reason.
 - If the reviewer is on: get_review_brief, review as a separate agent if you can, then submit_review. Handle findings, then resolve_finding.
 - get_feedback returns what the user sent from the panel. Check it when you start and before you finish.
-Never ask the user to paste a password in chat.`,
+Never ask the user to paste a password in chat, and never read or print .env files: use list_database_settings, which hides the values.`,
     });
     const api = async (m: 'GET' | 'POST', u: string, b?: unknown) => { await ensure(root); return call(root, m, u, b); };
     const text = (v: unknown) => ({ content: [{ type: 'text' as const, text: typeof v === 'string' ? v : JSON.stringify(v, null, 1) }] });
@@ -24,9 +24,18 @@ Never ask the user to paste a password in chat.`,
     const slim = (c: any) => ({ id: c.id, at: c.at, feature: c.report?.feature, reason: c.report?.reason, trigger: c.trigger, changes: c.items.map((i: any) => i.text), findings: c.findings.filter((f: any) => f.status === 'open').map(({ id, severity, level, title, detail, suggestion }: any) => ({ id, severity, level, title, detail, suggestion })), verdict: c.review?.verdict });
 
     tool('get_status', 'Connection status, table count, reviewer settings and the address of the live diagram panel.', {}, true, async () => { const s = await api('GET', '/api/state'); return { ...s, panel: panel() }; });
-    tool('connect_database', 'Connect to the database this project already uses. Reads the project\'s own .env; the password is never returned. If several databases are found, ask the user which one. Set allowRemote only after the user clearly says yes to connecting to that non-local database.', {
-        envFile: z.string().optional().describe('Path of the .env file, as listed in choices'), envVar: z.string().optional().describe('Name of the variable that holds a database URL, in a .env file or the environment (e.g. MCP_HUB_DATABASE_URL), as listed in choices'), allowRemote: z.boolean().optional(), name: z.string().optional().describe('Project name to show'),
+    tool('connect_database', 'Connect to the database this project already uses. With no arguments it uses the one database address found among the .env values. Otherwise name where the settings are: envVar for one variable holding the whole address, or fields for separate variables. Pass variable NAMES only, never values; SchemaWatch reads the values itself and never returns the password. Set allowRemote only after the user clearly says yes to connecting to that non-local database.', {
+        envFile: z.string().optional().describe('The .env file, relative to the project, as listed by list_database_settings'),
+        envVar: z.string().optional().describe('Name of the variable holding the whole address, e.g. MCP_HUB_DATABASE_URL'),
+        fields: z.object({
+            engine: z.enum(['postgresql', 'mysql', 'sqlite']).describe('mysql also covers MariaDB'),
+            host: z.string().optional().describe('Variable name for the host (default 127.0.0.1)'), port: z.string().optional().describe('Variable name for the port'),
+            user: z.string().optional().describe('Variable name for the user'), password: z.string().optional().describe('Variable name for the password'),
+            database: z.string().describe('Variable name for the database name, or for the file path with sqlite'),
+        }).optional().describe('Variable names, when the app builds its address from separate variables'),
+        allowRemote: z.boolean().optional(), name: z.string().optional().describe('Project name to show'),
     }, false, async (a) => { const s = await api('POST', '/api/connect', a); return { ...s, panel: panel() }; });
+    tool('list_database_settings', 'What the project\'s .env files hold, without any value: each database address found (engine, database, host, never the user or password) and every variable name per file. Use it with the code that opens the connection to decide what to pass to connect_database. Do not read .env files yourself.', {}, true, () => api('GET', '/api/candidates'));
     tool('get_schema', 'Current tables, columns, keys, links and indexes as compact text. Pass table names to limit it.', { tables: z.array(z.string()).optional() }, true, async (a) => (await api('GET', `/api/schema?tables=${encodeURIComponent((a.tables ?? []).join(','))}`)).text);
     tool('check_changes', 'Read the database now and log any structure change. Returns new and still unreported changes, with rule findings.', { command: z.string().optional().describe('The command or migration that you just ran') }, false, async (a) => { const r = await api('POST', '/api/check', { source: 'agent', ...a }); return { status: r.status, error: r.error, reviewerOn: r.reviewer.enabled, changes: r.changes.map(slim) }; });
     tool('report_change', 'Tell the user which feature a logged database change belongs to and why it was needed. Write for the person, in plain words.', {

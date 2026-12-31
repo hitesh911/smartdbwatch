@@ -26,7 +26,7 @@ One bundled binary, `plugin/dist/schemawatch.mjs`, with subcommands routed in `e
 `client.ts` finds the daemon through `.schemawatch/daemon.json` (port and pid). It starts the daemon detached, using `start.lock` so that two sessions don't both start one.
 
 Core logic:
-- `db.ts`: finds connections in the project's `.env` files (Laravel `DB_*` or `DATABASE_URL`, up to two folders down) and introspects them inside a read-only session, **using ChartDB's own metadata queries**.
+- `db.ts`: finds connections in the project's `.env` files (up to two folders down). It judges each **value**, not the variable's name, and also understands Laravel `DB_*`. It introspects inside a read-only session, **using ChartDB's own metadata queries**. Connecting splits the work: when auto-detection is ambiguous, the agent reads the app's code and passes only variable **names** (`envVar`, or `fields` for separate host/user/password variables, listed by `list_database_settings`). `resolveConnection` reads the values fresh on every poll. `readEnv` refuses any path that isn't one of the project's own `.env` files.
 - `schema.ts`: turns the metadata into a ChartDB `Diagram` snapshot (`loadFromDatabaseMetadata`), diffs snapshots with **ChartDB's `generateDiff`**, and builds the readable change items, the schema text for the model, and the undo SQL plan. The undo SQL is only shown, never run.
 - `rules.ts`: the instant rule checks (e.g. money stored as float, a dropped column the code still uses, the tenant column).
 - `reviewer.ts`: the instructions given to the reviewer agent.
