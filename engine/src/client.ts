@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { VERSION } from './daemon';
 
 const infoFile = (root: string) => path.join(root, '.schemawatch', 'daemon.json');
 export const readInfo = (root: string): { port: number; pid: number; version?: string } | undefined => {
@@ -20,7 +21,12 @@ export const alive = async (root: string) => {
     try { return (await call(root, 'GET', '/api/state', undefined, 1500)).root === root; } catch { return false; }
 };
 export async function ensure(root: string): Promise<void> {
-    if (await alive(root)) return;
+    if (await alive(root)) {
+        if (readInfo(root)?.version === VERSION) return;
+        // A daemon left running by an older version of the plugin: replace it so fixes take effect.
+        await call(root, 'POST', '/api/stop', {}, 3000).catch(() => {});
+        for (let n = 0; n < 25 && (await alive(root)); n++) await new Promise((r) => setTimeout(r, 200));
+    }
     const lock = path.join(root, '.schemawatch', 'start.lock');
     fs.mkdirSync(path.dirname(lock), { recursive: true });
     let mine = false;

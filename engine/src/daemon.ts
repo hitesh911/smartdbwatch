@@ -9,7 +9,7 @@ import { findUsages, gitInfo, Store } from './project';
 import type { Change, Finding, Level, ProjectContext, Severity, Snapshot } from './types';
 import { reviewInstructions } from './reviewer';
 
-export const VERSION = '0.1.0';
+export const VERSION = '0.1.1';
 const UI = process.env.SCHEMAWATCH_UI ?? path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 
 class HttpError extends Error { constructor(readonly status: number, m: string) { super(m); } }

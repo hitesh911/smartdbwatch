@@ -54,6 +54,10 @@ try {
     sw2(['stop']);
     fs.rmSync(path.join(root2, '.schemawatch'), { recursive: true });
     assert.match(sw2(['connect', '--env-var', 'MCP_HUB_DATABASE_URL']), /Connected to sqlite: hub\.db/, 'the named variable is read from .env');
+    const info = path.join(root2, '.schemawatch/daemon.json'), old = JSON.parse(fs.readFileSync(info));
+    fs.writeFileSync(info, JSON.stringify({ ...old, version: '0.0.0' }));
+    sw2(['status']);
+    assert.notEqual(JSON.parse(fs.readFileSync(info)).pid, old.pid, 'a daemon from an older version is replaced');
     console.log('All checks passed');
 } finally {
     sw2(['stop']); db2.close(); try { fs.rmSync(root2, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 }); } catch (e) { console.warn(`cleanup: ${e.code} ${root2}`); }
