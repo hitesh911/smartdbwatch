@@ -16,7 +16,15 @@ const HELP = `schemawatch <command> [--project <folder>]
   mcp       run as an MCP server (Claude Code, Codex, Antigravity...)`;
 
 async function main() {
-    if (cmd === 'hook') { try { await hook(args[1]); } catch { /* a watcher must never break the session it watches */ } return process.exit(0); }
+    if (cmd === 'hook') {
+        // A watcher must never break the session it watches: swallow errors, and let the process end by itself.
+        // process.exit() here, while sockets were still closing, crashed Node on Windows. The unref'd timer is
+        // only a backstop in case something is left open.
+        try { await hook(args[1]); } catch { /* ignore */ }
+        process.exitCode = 0;
+        setTimeout(() => process.exit(0), 5000).unref();
+        return;
+    }
     if (cmd === 'mcp') return mcp(findRoot(start));
     if (cmd === 'daemon') { await startDaemon(opt('project')!); return; }
     const root = findRoot(start);
@@ -47,4 +55,4 @@ async function main() {
         }
     }
 }
-main().catch((e) => { console.error((e as Error).message); process.exit(1); });
+main().catch((e) => { console.error((e as Error).message); process.exitCode = 1; });

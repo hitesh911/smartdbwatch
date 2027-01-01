@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -8,13 +9,32 @@ const infoFile = (root: string) => path.join(root, '.schemawatch', 'daemon.json'
 export const readInfo = (root: string): { port: number; pid: number; version?: string } | undefined => {
     try { return JSON.parse(fs.readFileSync(infoFile(root), 'utf8')); } catch { return undefined; }
 };
-export async function call<T = any>(root: string, method: 'GET' | 'POST', url: string, body?: unknown, timeout = 30000): Promise<T> {
+/**
+ * Plain node:http with no keep-alive, not fetch. fetch leaves pooled sockets open, and on Windows a short-lived
+ * process that exits while they close aborts in libuv ("Assertion failed ... src\win\async.c"), which Claude
+ * Code reports as a failed hook. With every socket closed per request, the process can end on its own.
+ */
+export function call<T = any>(root: string, method: 'GET' | 'POST', url: string, body?: unknown, timeout = 30000): Promise<T> {
     const i = readInfo(root);
-    if (!i) throw new Error('SchemaWatch is not running');
-    const r = await fetch(`http://127.0.0.1:${i.port}${url}`, { method, headers: body !== undefined ? { 'content-type': 'application/json' } : {}, body: body !== undefined ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeout) });
-    const j = await r.json();
-    if (!r.ok) throw new Error(j?.error ?? `HTTP ${r.status}`);
-    return j as T;
+    if (!i) return Promise.reject(new Error('SchemaWatch is not running'));
+    const data = body !== undefined ? JSON.stringify(body) : undefined;
+    return new Promise<T>((resolve, reject) => {
+        const req = http.request({ host: '127.0.0.1', port: i.port, path: url, method, agent: false, timeout,
+            headers: { connection: 'close', ...(data !== undefined ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } : {}) } }, (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (c: Buffer) => chunks.push(c));
+            res.on('end', () => {
+                let j: any;
+                try { j = JSON.parse(Buffer.concat(chunks).toString('utf8')); } catch { return reject(new Error(`Bad reply from SchemaWatch (HTTP ${res.statusCode})`)); }
+                if ((res.statusCode ?? 500) >= 400) return reject(new Error(j?.error ?? `HTTP ${res.statusCode}`));
+                resolve(j as T);
+            });
+            res.on('error', reject);
+        });
+        req.on('timeout', () => req.destroy(new Error('SchemaWatch did not answer in time')));
+        req.on('error', reject);
+        req.end(data);
+    });
 }
 /** True only when the port answers for this very project. */
 export const alive = async (root: string) => {

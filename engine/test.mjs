@@ -1,5 +1,5 @@
 // End-to-end check on a throwaway SQLite project: node test.mjs
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -29,6 +29,11 @@ try {
     const port = JSON.parse(fs.readFileSync(path.join(root, '.schemawatch/daemon.json'))).port;
     const post = (u, b, h = {}) => fetch(`http://127.0.0.1:${port}/api/${u}`, { method: 'POST', headers: { 'content-type': 'application/json', ...h }, body: JSON.stringify(b) });
     assert.equal((await post('settings', { enabled: false }, { origin: 'http://evil.example' })).status, 403, 'other sites are refused');
+    // Windows used to abort in libuv when a hook exited with sockets still closing (exit 3221226505).
+    for (let n = 0; n < 12; n++) {
+        const r = spawnSync('node', ['--no-warnings', bin, 'hook', n % 2 ? 'prompt' : 'post'], { cwd: root, env, input: JSON.stringify(bash('ls')), encoding: 'utf8' });
+        assert.equal(r.status, 0, `hook exits cleanly: ${r.stderr}`);
+    }
     assert.equal(hook('stop').decision, 'block', 'asks for the report and review once');
     assert.equal(hook('stop'), null, 'and does not nag');
     await post('decide', { changeId: 'c0001', action: 'undo' });
