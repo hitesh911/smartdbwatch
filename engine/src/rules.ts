@@ -81,7 +81,8 @@ export function runRules({ before, after, items, context, usages }: RuleInput): 
         if (i.kind === 'table.added' && t && !t.isView && !FRAMEWORK.test(t.name)) {
             if (!t.fields.some((f) => f.primaryKey))
                 add({ level: 'technical', severity: 'high', table: i.table, action: 'redo', title: `${i.table} has no primary key`, detail: 'No column identifies a row.', consequence: 'Rows cannot be updated or deleted safely, and most ORMs fail on it.', suggestion: 'Add an id column, or a composite key for a pure link table.' });
-            if (tenant && !t.fields.some((f) => f.name === tenant)) {
+            // The table the business column points to (shops for shop_id) is the business itself.
+            if (tenant && !t.fields.some((f) => f.name === tenant) && !links.some((l) => l.column === tenant && l.refTable === i.table)) {
                 const parent = links.find((l) => l.table === i.table && tables.get(l.refTable)?.fields.some((f) => f.name === tenant));
                 add({ level: 'business', severity: parent ? 'medium' : 'high', table: i.table, action: 'redo', title: `${i.table} has no ${tenant}`, detail: parent ? `Most tables carry ${tenant}. This one only reaches it through ${parent.refTable}.` : `Most tables carry ${tenant}, and nothing here links back to it.`, consequence: parent ? 'Every query must join to stay inside one business; one missed join shows another customer’s data.' : 'One business could see or change another business’s rows.', suggestion: `Add ${tenant} with a foreign key and index, or confirm this data is shared by everyone.` });
             }

@@ -6,10 +6,10 @@ index e69de29..965803d 100644
 +window.env = { HIDE_CHARTDB_CLOUD: 'true', DISABLE_ANALYTICS: 'true' };
 diff --git a/src/live/live-audit.tsx b/src/live/live-audit.tsx
 new file mode 100644
-index 0000000..eb04d54
+index 0000000..ff64821
 --- /dev/null
 +++ b/src/live/live-audit.tsx
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,309 @@
 +import React, { useEffect, useRef, useState } from 'react';
 +import { ListChecks, Loader2, Sparkles, Wrench } from 'lucide-react';
 +import { Button } from '@/components/button/button';
@@ -78,9 +78,14 @@ index 0000000..eb04d54
 +                    </span>
 +                ) : null}
 +            </div>
-+            <p className="mt-1.5 break-words text-sm font-medium leading-snug">
++            <button
++                type="button"
++                onClick={() => onShowTables(f.tables)}
++                title="Show these tables on the diagram"
++                className="mt-1.5 block break-words text-left text-sm font-medium leading-snug hover:underline"
++            >
 +                {f.title}
-+            </p>
++            </button>
 +            {f.where.length ? (
 +                <div className="mt-1.5 flex flex-wrap gap-1">
 +                    {where.map((w) => (
@@ -316,10 +321,10 @@ index 0000000..eb04d54
 +};
 diff --git a/src/live/live-client.ts b/src/live/live-client.ts
 new file mode 100644
-index 0000000..e849a23
+index 0000000..2c83376
 --- /dev/null
 +++ b/src/live/live-client.ts
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,146 @@
 +import type { Diagram } from '@/lib/domain/diagram';
 +import type { DBTable } from '@/lib/domain/db-table';
 +
@@ -334,12 +339,20 @@ index 0000000..e849a23
 +    consequence?: string;
 +    suggestion?: string;
 +    status: 'open' | 'sent' | 'dismissed' | 'resolved';
++    table?: string;
++    column?: string;
 +    note?: string;
 +}
 +export interface LiveChange {
 +    id: string;
 +    at: string;
-+    items: { kind: string; table: string; text: string }[];
++    items: {
++        kind: string;
++        table: string;
++        text: string;
++        before?: string;
++        after?: string;
++    }[];
 +    tables: string[];
 +    trigger: { source: string; command?: string; agent?: string };
 +    git: { branch?: string; commit?: string; files: string[] };
@@ -349,7 +362,7 @@ index 0000000..e849a23
 +        reason: string;
 +        files?: string[];
 +    };
-+    review?: { verdict: string; summary: string };
++    review?: { verdict: string; summary: string; at?: string };
 +    findings: LiveFinding[];
 +    undo: { sql: string[]; dataLoss: string[] };
 +}
@@ -460,12 +473,13 @@ index 0000000..e849a23
 +};
 diff --git a/src/live/live-panel.tsx b/src/live/live-panel.tsx
 new file mode 100644
-index 0000000..a16219e
+index 0000000..9a04749
 --- /dev/null
 +++ b/src/live/live-panel.tsx
-@@ -0,0 +1,658 @@
+@@ -0,0 +1,767 @@
 +import React, { useCallback, useEffect, useRef, useState } from 'react';
-+import { useReactFlow } from '@xyflow/react';
++import { useReactFlow, useStoreApi } from '@xyflow/react';
++import type { DBTable } from '@/lib/domain/db-table';
 +import { ChevronRight, Copy, Eye, Radio, Undo2 } from 'lucide-react';
 +import { useChartDB } from '@/hooks/use-chartdb';
 +import { useDiff } from '@/context/diff-context/use-diff';
@@ -479,7 +493,7 @@ index 0000000..a16219e
 +    LiveState,
 +    Severity,
 +} from './live-client';
-+import { api, fetchDiagram, placeTables, saveLayout } from './live-client';
++import { api, fetchDiagram, placeTables } from './live-client';
 +import { AuditTab } from './live-audit';
 +
 +const SEVERITY: Record<Severity, string> = {
@@ -511,6 +525,27 @@ index 0000000..a16219e
 +        month: 'short',
 +    });
 +};
++/** "orders", "public.orders" or "orders.customer_id" all name the table orders. */
++const matches = (name: string, t: DBTable) =>
++    name === t.name ||
++    name === `${t.schema}.${t.name}` ||
++    name.split('.')[0] === t.name ||
++    name.split('.').slice(0, 2).join('.') === `${t.schema}.${t.name}`;
++const idsOf = (names: string[], tables: DBTable[]) => [
++    ...new Set(
++        tables.filter((t) => names.some((n) => matches(n, t))).map((t) => t.id)
++    ),
++];
++/** The tables a change touched, plus the tables on the other end of any link it added or removed. */
++const changedTables = (c: LiveChange) => [
++    ...c.tables,
++    ...c.items
++        .filter((i) => i.kind.startsWith('fk.'))
++        .map((i) =>
++            (i.after ?? i.before ?? '').split('.').slice(0, -1).join('.')
++        )
++        .filter(Boolean),
++];
 +const sign = (kind: string) =>
 +    kind.endsWith('added') ? '+' : kind.endsWith('removed') ? '−' : '~';
 +
@@ -534,7 +569,8 @@ index 0000000..a16219e
 +const FindingRow: React.FC<{
 +    finding: LiveFinding;
 +    onDecide: (action: 'fix' | 'dismiss') => void;
-+}> = ({ finding: f, onDecide }) => (
++    onFocus: () => void;
++}> = ({ finding: f, onDecide, onFocus }) => (
 +    <li className={cn('py-3', f.status !== 'open' && 'opacity-60')}>
 +        <div className="flex items-start gap-2">
 +            <span
@@ -545,9 +581,14 @@ index 0000000..a16219e
 +            >
 +                {f.severity}
 +            </span>
-+            <p className="break-words text-sm font-medium leading-snug">
++            <button
++                type="button"
++                onClick={onFocus}
++                title={f.table ? `Show ${f.table} on the diagram` : undefined}
++                className="break-words text-left text-sm font-medium leading-snug hover:underline"
++            >
 +                {f.title}
-+            </p>
++            </button>
 +        </div>
 +        <p className="mt-1.5 break-words text-[13px] leading-snug text-muted-foreground">
 +            {f.detail} {f.consequence}
@@ -592,7 +633,8 @@ index 0000000..a16219e
 +    onToggle: () => void;
 +    onShow: () => void;
 +    onError: (m: string) => void;
-+}> = ({ change: c, open, shown, onToggle, onShow, onError }) => {
++    onFocusTables: (tables: string[]) => void;
++}> = ({ change: c, open, shown, onToggle, onShow, onError, onFocusTables }) => {
 +    const [note, setNote] = useState('');
 +    const [undoSent, setUndoSent] = useState(false);
 +    const active = c.findings.filter((f) => f.status === 'open');
@@ -710,6 +752,11 @@ index 0000000..a16219e
 +                                    key={f.id}
 +                                    finding={f}
 +                                    onDecide={(a) => decide(a, f.id)}
++                                    onFocus={() =>
++                                        onFocusTables(
++                                            f.table ? [f.table] : c.tables
++                                        )
++                                    }
 +                                />
 +                            ))}
 +                        </ul>
@@ -801,8 +848,9 @@ index 0000000..a16219e
 +export const LivePanel: React.FC = () => {
 +    const { updateDiagramData, loadDiagramFromData, currentDiagram } =
 +        useChartDB();
-+    const { calculateDiff, resetDiff, hasDiff } = useDiff();
++    const { calculateDiff, resetDiff } = useDiff();
 +    const { fitView } = useReactFlow();
++    const storeApi = useStoreApi();
 +    const [state, setState] = useState<LiveState>();
 +    const [changes, setChanges] = useState<LiveChange[]>([]);
 +    const [open, setOpen] = useState<string>();
@@ -838,16 +886,43 @@ index 0000000..a16219e
 +        return c;
 +    }, []);
 +    const refreshAudit = useCallback(async () => {
-+        setAudit(await api<LiveAudit>('audit/state'));
++        const a = await api<LiveAudit>('audit/state');
++        setAudit(a);
++        return a;
 +    }, []);
++    // The canvas is read-only, so a refresh only replaces what is on screen: no browser storage write
++    // of the whole diagram, which cost seconds on a large schema.
 +    const showCurrent = useCallback(async () => {
 +        const d = await fetchDiagram();
 +        setShown(undefined);
 +        resetDiff();
-+        if (d) await updateDiagramData(d, { forceUpdateStorage: true });
++        if (d) await updateDiagramData(d);
 +    }, [resetDiff, updateDiagramData]);
++
++    const diagramRef = useRef(currentDiagram);
++    diagramRef.current = currentDiagram;
++    /** Zooms to the named tables and selects them, which highlights their links. */
++    const focusTables = useCallback(
++        (names: string[], among?: DBTable[]) => {
++            const want = names.filter(Boolean);
++            const ids = [
++                ...new Set(
++                    (among ?? diagramRef.current.tables ?? [])
++                        .filter((t) => want.some((n) => matches(n, t)))
++                        .map((t) => t.id)
++                ),
++            ];
++            if (!ids.length) return;
++            zoomTo(ids);
++            // addSelectedNodes also unselects everything else. Resetting first, in the same tick,
++            // made re-focusing an already selected table clear it instead.
++            setTimeout(() => storeApi.getState().addSelectedNodes(ids), 700);
++        },
++        [zoomTo, storeApi]
++    );
++
 +    const showChange = useCallback(
-+        async (id: string) => {
++        async (id: string, focusOn?: string[]) => {
 +            const r = await api<{ before: Diagram; after: Diagram }>(
 +                `change?id=${id}`
 +            );
@@ -857,39 +932,24 @@ index 0000000..a16219e
 +            loadDiagramFromData(before);
 +            calculateDiff({ diagram: before, newDiagram: after });
 +            setShown(id);
++            const both = [...(before.tables ?? []), ...(after.tables ?? [])];
++            if (focusOn?.length) return focusTables(focusOn, both);
 +            const c = (await api<LiveChange[]>('changes')).find(
 +                (x) => x.id === id
 +            );
-+            const ids = [...(before.tables ?? []), ...(after.tables ?? [])]
-+                .filter((t) =>
-+                    c?.tables.some((n) => n.split('.').pop() === t.name)
-+                )
-+                .map((t) => t.id);
-+            zoomTo([...new Set(ids)]);
++            if (c) zoomTo(idsOf(changedTables(c), both));
 +        },
-+        [resetDiff, loadDiagramFromData, calculateDiff, zoomTo]
++        [resetDiff, loadDiagramFromData, calculateDiff, zoomTo, focusTables]
 +    );
 +
-+    // Remember where the person drags tables, but not while a past change is on screen.
-+    useEffect(() => {
-+        if (!hasDiff && state && currentDiagram.id === state.projectId)
-+            saveLayout(state.projectId, currentDiagram.tables ?? []);
-+    }, [currentDiagram, hasDiff, state]);
-+
-+    /** Highlights tables named in an audit finding, on the live diagram. */
++    /** Focuses tables named in a finding, on the live diagram. */
 +    const showTables = useCallback(
 +        async (names: string[]) => {
++            const known = diagramRef.current.tables ?? [];
 +            if (shownRef.current) await showCurrent();
-+            const ids = (currentDiagram.tables ?? [])
-+                .filter((t) =>
-+                    names.some(
-+                        (n) => n === t.name || n === `${t.schema}.${t.name}`
-+                    )
-+                )
-+                .map((t) => t.id);
-+            if (ids.length) zoomTo(ids);
++            focusTables(names, known);
 +        },
-+        [currentDiagram, showCurrent, zoomTo]
++        [showCurrent, focusTables]
 +    );
 +
 +    const handlers = useRef({
@@ -897,18 +957,56 @@ index 0000000..a16219e
 +        refreshAudit,
 +        showCurrent,
 +        showChange,
++        showTables,
 +    });
-+    handlers.current = { refreshLog, refreshAudit, showCurrent, showChange };
++    handlers.current = {
++        refreshLog,
++        refreshAudit,
++        showCurrent,
++        showChange,
++        showTables,
++    };
 +    useEffect(() => {
 +        const fail = (e: Error) => setError(e.message);
 +        const es = new EventSource('/api/events');
++        // What was already on screen when the panel opened, so only news moves the canvas.
++        const reviewed = new Map<string, string | undefined>();
++        let auditSeen: string | undefined | null = null;
 +        es.onopen = () => {
 +            setOnline(true);
-+            handlers.current.refreshLog().catch(fail);
-+            handlers.current.refreshAudit().catch(fail);
++            handlers.current
++                .refreshLog()
++                .then((list) =>
++                    list.forEach((c) => reviewed.set(c.id, c.review?.at))
++                )
++                .catch(fail);
++            handlers.current
++                .refreshAudit()
++                .then((a) => {
++                    auditSeen = a.reviewerAt;
++                })
++                .catch(fail);
 +        };
 +        es.addEventListener('audit', () => {
-+            handlers.current.refreshAudit().catch(fail);
++            handlers.current
++                .refreshAudit()
++                .then((a) => {
++                    // A deep review just finished: show its findings, starting with the worst.
++                    if (
++                        auditSeen !== null &&
++                        a.reviewerAt &&
++                        a.reviewerAt !== auditSeen
++                    ) {
++                        setTab('audit');
++                        const top = a.findings.find(
++                            (f) =>
++                                f.source === 'reviewer' && f.status === 'open'
++                        );
++                        if (top) return handlers.current.showTables(top.tables);
++                    }
++                    if (auditSeen !== null) auditSeen = a.reviewerAt;
++                })
++                .catch(fail);
 +        });
 +        es.onerror = () => setOnline(false);
 +        es.addEventListener('state', () => {
@@ -924,12 +1022,35 @@ index 0000000..a16219e
 +            handlers.current
 +                .refreshLog()
 +                .then((list) => {
++                    const c = list.find((x) => x.id === id);
++                    // The reviewer just judged this change: open it on the tables it talks about.
++                    if (c?.review?.at && reviewed.get(id) !== c.review.at) {
++                        const was = reviewed.has(id);
++                        reviewed.set(id, c.review.at);
++                        const about = c.findings
++                            .filter(
++                                (f) =>
++                                    f.source === 'reviewer' &&
++                                    f.status === 'open'
++                            )
++                            .map((f) => f.table ?? '');
++                        if (was || about.length) {
++                            setTab('changes');
++                            setOpen(id);
++                            return handlers.current.showChange(
++                                id,
++                                about.filter(Boolean).length ? about : undefined
++                            );
++                        }
++                    }
 +                    // A brand-new change opens itself; edits to old ones do not move the view.
 +                    if (list[0]?.id === id && id !== latest) {
 +                        const isNew =
 +                            Date.now() - Date.parse(list[0].at) < 15000;
 +                        latest = id;
++                        if (!reviewed.has(id)) reviewed.set(id, undefined);
 +                        if (isNew) {
++                            setTab('changes');
 +                            setOpen(id);
 +                            return handlers.current.showChange(id);
 +                        }
@@ -1105,6 +1226,7 @@ index 0000000..a16219e
 +                                ).catch((e) => setError(e.message))
 +                            }
 +                            onError={setError}
++                            onFocusTables={(t) => focusTables(t)}
 +                        />
 +                    ))}
 +                    {!changes.length ? (
@@ -1116,12 +1238,183 @@ index 0000000..a16219e
 +                </ul>
 +            )}
 +            <p className="border-t px-3 py-2 text-xs text-muted-foreground">
-+                This diagram mirrors the database. Moving tables is saved;
-+                editing them here does not change the database.
++                A read-only mirror of the database: zoom and pan to explore,
++                click a table to see its links.
 +            </p>
 +        </aside>
 +    );
 +};
+diff --git a/src/pages/editor-page/canvas/canvas.tsx b/src/pages/editor-page/canvas/canvas.tsx
+index 7e868bc..68eba7f 100644
+--- a/src/pages/editor-page/canvas/canvas.tsx
++++ b/src/pages/editor-page/canvas/canvas.tsx
+@@ -1671,6 +1671,11 @@ export const Canvas: React.FC<CanvasProps> = ({ initialTables }) => {
+             >
+                 <ReactFlow
+                     onlyRenderVisibleElements
++                    // Read-only: look, zoom and pan. No dragging, connecting or deleting, which
++                    // also spares React Flow the bookkeeping those need on every pointer move.
++                    nodesDraggable={!readonly}
++                    nodesConnectable={!readonly}
++                    edgesFocusable={!readonly}
+                     colorMode={effectiveTheme}
+                     className={cn('nodes-animated', {
+                         'canvas-cursor-multi-select': shiftPressed,
+@@ -1699,7 +1704,7 @@ export const Canvas: React.FC<CanvasProps> = ({ initialTables }) => {
+                     selectionMode={SelectionMode.Full}
+                     onPaneClick={onPaneClickHandler}
+                     connectionLineComponent={ConnectionLine}
+-                    deleteKeyCode={['Backspace', 'Delete']}
++                    deleteKeyCode={readonly ? null : ['Backspace', 'Delete']}
+                     multiSelectionKeyCode={['Shift', 'Meta', 'Control']}
+                 >
+                     <Controls
+diff --git a/src/pages/editor-page/canvas/table-node/table-node-field.tsx b/src/pages/editor-page/canvas/table-node/table-node-field.tsx
+index 724d3f9..340d94d 100644
+--- a/src/pages/editor-page/canvas/table-node/table-node-field.tsx
++++ b/src/pages/editor-page/canvas/table-node/table-node-field.tsx
+@@ -79,6 +79,23 @@ const arePropsEqual = (
+     );
+ };
+ 
++const pendingNodeUpdates = new Set<string>();
++let nodeUpdateFrame: number | undefined;
++/** Collects the tables whose fields changed in this frame and updates each of them once. */
++const scheduleNodeUpdate = (
++    update: (ids: string[]) => void,
++    tableNodeId: string
++) => {
++    pendingNodeUpdates.add(tableNodeId);
++    if (nodeUpdateFrame !== undefined) return;
++    nodeUpdateFrame = requestAnimationFrame(() => {
++        nodeUpdateFrame = undefined;
++        const ids = [...pendingNodeUpdates];
++        pendingNodeUpdates.clear();
++        update(ids);
++    });
++};
++
+ export const TableNodeField: React.FC<TableNodeFieldProps> = React.memo(
+     ({
+         field,
+@@ -178,13 +195,10 @@ export const TableNodeField: React.FC<TableNodeFieldProps> = React.memo(
+                 previousNumberOfEdgesToFieldRef.current === null ||
+                 previousNumberOfEdgesToFieldRef.current !== numberOfEdgesToField
+             ) {
+-                // Use requestAnimationFrame for immediate but batched update
+-                const frameId = requestAnimationFrame(() => {
+-                    updateNodeInternals(tableNodeId);
+-                    previousNumberOfEdgesToFieldRef.current =
+-                        numberOfEdgesToField;
+-                });
+-                return () => cancelAnimationFrame(frameId);
++                previousNumberOfEdgesToFieldRef.current = numberOfEdgesToField;
++                // One update per table per frame, not one per field: each call searches the page
++                // for the node and measures it again, which was a thousand calls on a large schema.
++                scheduleNodeUpdate(updateNodeInternals, tableNodeId);
+             }
+         }, [tableNodeId, updateNodeInternals, numberOfEdgesToField]);
+ 
+diff --git a/src/pages/editor-page/canvas/table-node/table-node.tsx b/src/pages/editor-page/canvas/table-node/table-node.tsx
+index 50bb2eb..84d6379 100644
+--- a/src/pages/editor-page/canvas/table-node/table-node.tsx
++++ b/src/pages/editor-page/canvas/table-node/table-node.tsx
+@@ -71,6 +71,39 @@ export type TableNodeType = Node<
+     'table'
+ >;
+ 
++const sameEdges = (a: EdgeType[], b: EdgeType[]) =>
++    a.length === b.length && a.every((e, i) => e === b[i]);
++
++/**
++ * Selected or highlighted links per table, worked out once per edges array. The store runs every
++ * table's selector on each update (every frame of a zoom), so a scan of all edges per table added up.
++ */
++const NO_EDGES: RelationshipEdgeType[] = [];
++const highlightedByTable = new WeakMap<
++    EdgeType[],
++    Map<string, RelationshipEdgeType[]>
++>();
++const highlightedEdgesOf = (edges: EdgeType[], tableId: string) => {
++    let byTable = highlightedByTable.get(edges);
++    if (!byTable) {
++        byTable = new Map();
++        for (const edge of edges) {
++            if (
++                edge.type !== 'relationship-edge' ||
++                !(edge.selected || edge.data?.highlighted)
++            )
++                continue;
++            for (const end of new Set([edge.source, edge.target])) {
++                const list = byTable.get(end) ?? [];
++                list.push(edge as RelationshipEdgeType);
++                byTable.set(end, list);
++            }
++        }
++        highlightedByTable.set(edges, byTable);
++    }
++    return byTable.get(tableId) ?? NO_EDGES;
++};
++
+ export const TableNode: React.FC<NodeProps<TableNodeType>> = React.memo(
+     ({
+         selected,
+@@ -87,7 +120,15 @@ export const TableNode: React.FC<NodeProps<TableNodeType>> = React.memo(
+         },
+     }) => {
+         const { updateTable, relationships, readonly } = useChartDB();
+-        const edges = useStore((store) => store.edges) as EdgeType[];
++        // Only this table's selected or highlighted links. Reading every edge here made all tables
++        // re-render whenever any link changed, which is what made large schemas lag.
++        const selectedRelEdges = useStore(
++            useCallback(
++                (store) => highlightedEdgesOf(store.edges as EdgeType[], id),
++                [id]
++            ),
++            sameEdges
++        );
+         const {
+             openTableFromSidebar,
+             selectSidebarSection,
+@@ -208,22 +249,6 @@ export const TableNode: React.FC<NodeProps<TableNodeType>> = React.memo(
+         const { isDiffTableChanged, isDiffNewTable, isDiffTableRemoved } =
+             diffState;
+ 
+-        const selectedRelEdges: RelationshipEdgeType[] = useMemo(() => {
+-            if (edges.length === 0) return [];
+-
+-            const relEdges: RelationshipEdgeType[] = [];
+-            for (const edge of edges) {
+-                if (
+-                    edge.type === 'relationship-edge' &&
+-                    (edge.source === id || edge.target === id) &&
+-                    (edge.selected || edge.data?.highlighted)
+-                ) {
+-                    relEdges.push(edge as RelationshipEdgeType);
+-                }
+-            }
+-            return relEdges;
+-        }, [edges, id]);
+-
+         const highlightedFieldIds = useMemo(() => {
+             const fieldIds = new Set<string>();
+             selectedRelEdges.forEach((edge) => {
+@@ -454,11 +479,13 @@ export const TableNode: React.FC<NodeProps<TableNodeType>> = React.memo(
+                     }}
+                     onMouseEnter={() => {
+                         setIsHovering(true);
+-                        setHoveringTableId(table.id);
++                        // Only needed to draw a new relationship. In read-only mode it would
++                        // re-render every table through the canvas context on each hover.
++                        if (!readonly) setHoveringTableId(table.id);
+                     }}
+                     onMouseLeave={() => {
+                         setIsHovering(false);
+-                        setHoveringTableId(null);
++                        if (!readonly) setHoveringTableId(null);
+                     }}
+                 >
+                     <NodeResizer
 diff --git a/src/pages/editor-page/editor-desktop-layout.tsx b/src/pages/editor-page/editor-desktop-layout.tsx
 index c3a56a5..a3371eb 100644
 --- a/src/pages/editor-page/editor-desktop-layout.tsx
@@ -1165,7 +1458,7 @@ index c3a56a5..a3371eb 100644
              </SidebarProvider>
          </>
 diff --git a/src/pages/editor-page/editor-page.tsx b/src/pages/editor-page/editor-page.tsx
-index 8cc63ae..1ecd15d 100644
+index 8cc63ae..7e5fd56 100644
 --- a/src/pages/editor-page/editor-page.tsx
 +++ b/src/pages/editor-page/editor-page.tsx
 @@ -76,8 +76,8 @@ const EditorPageComponent: React.FC = () => {
@@ -1179,6 +1472,16 @@ index 8cc63ae..1ecd15d 100644
                  </title>
              </Helmet>
              <section
+@@ -120,7 +120,8 @@ export const EditorPage: React.FC = () => (
+                         <ConfigProvider>
+                             <RedoUndoStackProvider>
+                                 <DiffProvider>
+-                                    <ChartDBProvider>
++                                    {/* SchemaWatch mirrors the database: the canvas is for looking, never editing. */}
++                                    <ChartDBProvider readonly>
+                                         <DiagramFilterProvider>
+                                             <HistoryProvider>
+                                                 <ReactFlowProvider>
 diff --git a/src/pages/editor-page/top-navbar/top-navbar.tsx b/src/pages/editor-page/top-navbar/top-navbar.tsx
 index fa94dd4..5ce90e5 100644
 --- a/src/pages/editor-page/top-navbar/top-navbar.tsx

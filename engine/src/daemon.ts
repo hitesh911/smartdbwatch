@@ -10,7 +10,7 @@ import type { AuditFinding, AuditState, Change, Connection, Finding, Level, Proj
 import { auditInstructions, reviewInstructions } from './reviewer';
 import { auditRules, fixRequest, mergeAudit } from './audit';
 
-export const VERSION = '0.1.5';
+export const VERSION = '0.1.6';
 const UI = process.env.SCHEMAWATCH_UI ?? path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 
 class HttpError extends Error { constructor(readonly status: number, m: string) { super(m); } }

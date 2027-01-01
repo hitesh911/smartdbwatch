@@ -37,6 +37,15 @@ Plugin surface in `plugin/`: `skills/*/SKILL.md` (the slash commands `connect`, 
 
 The UI's live panel is ChartDB code: the Changes tab (change log, findings, undo/fix buttons) and the Audit tab (`live-audit.tsx`). It lives only in `chartdb-live-panel.patch` (`src/live/*` plus router and editor changes). To change it, edit inside `./chartdb`, check it with `npx tsc --noEmit -p tsconfig.app.json` and `npx eslint src/live` there, then regenerate the patch with `git -C chartdb add -N src/live && git -C chartdb diff > chartdb-live-panel.patch`. The `add -N` matters, because the `src/live` files are new. Its TypeScript types (`live-client.ts`) mirror `engine/src/types.ts`, so keep the two in sync.
 
+**Read-only canvas and speed.** `ChartDBProvider readonly` (in `editor-page.tsx`) turns off editing and dragging, and the in-app storage writes that come with them. Measure the panel on a 200+ table schema before and after canvas changes. A headless Chromium with Playwright and a `PerformanceObserver('longtask')` works well, and a CPU profile through CDP finds the hot spots. The fixes so far each stop one large-schema cascade:
+- Each table node subscribes only to its own highlighted edges, through a per-edges-array cache (`table-node.tsx`).
+- Fields batch `updateNodeInternals` to once per table per frame (`table-node-field.tsx`).
+- Hover no longer writes canvas context in read-only mode.
+- The live panel never uses `forceUpdateStorage`.
+- Keep `onlyRenderVisibleElements`: rendering every table blocked the page for 40+ s.
+
+**Focus.** `focusTables` in `live-panel.tsx` zooms to and selects tables, and the selection highlights their links. It fires on a new change (including the tables on the other end of added or removed links), on a new reviewer verdict (the tables its findings name), on a finished deep review (switching to the Audit tab), and on clicking a finding title.
+
 **Panel → agent.** The browser cannot start an agent. Every panel button that needs the agent (Fix, undo, Deep review) queues a `Feedback` item. The hooks deliver it: `prompt` with the user's next message, `post` at the agent's next tool step, and `stop` before it finishes. Codex and other hookless clients get it from `get_feedback`. An idle session gets nothing until the user types, and the panel says so.
 
 **Audit** (`audit.ts`): `auditRules` groups the per-change rules over the whole schema and adds normal-form checks (numbered columns, list columns, copied columns, natural keys without a unique index). Every finding gets a non-breaking `path` (expand, backfill, switch reads, drop later), tuned to the engine (`CONCURRENTLY` / `NOT VALID` on Postgres, `ALGORITHM=INPLACE` on MySQL). A deep review runs the db-reviewer agent with the task `"audit"` (`get_review_brief` / `submit_review` with changeId `"audit"`). `mergeAudit` keeps the user's dismiss and sent decisions across re-runs. Fix sends `fixRequest()` to the agent. It resolves with `resolve_finding` and changeId `"audit"`. State lives in `.schemawatch/audit.json`.
