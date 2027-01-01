@@ -89,6 +89,37 @@ export interface Feedback {
     changeId: string;
     text: string;
     delivered: boolean;
+    /** "audit-request" when the user asked for a reviewer audit from the panel. */
+    kind?: string;
+}
+/** One problem in the existing database, found by the rules or the reviewer agent, with a safe way to fix it. */
+export interface AuditFinding {
+    id: string;
+    /** Stable across runs for rule findings, so a dismissal sticks. */
+    key: string;
+    source: 'rules' | 'reviewer';
+    severity: Severity;
+    level: Level | 'normalization';
+    title: string;
+    detail: string;
+    consequence?: string;
+    suggestion?: string;
+    /** Places it applies to, for people: table or table.column. */
+    where: string[];
+    /** Tables involved, for highlighting on the diagram. */
+    tables: string[];
+    /** Steps that fix it without breaking the running app. */
+    path: string[];
+    status: 'open' | 'sent' | 'dismissed' | 'resolved';
+    note?: string;
+}
+export interface AuditState {
+    rulesAt?: string;
+    reviewerAt?: string;
+    reviewerSummary?: string;
+    /** A reviewer audit the user asked for: waiting for the agent, or handed to it. */
+    request?: { at: string; status: 'waiting' | 'sent' };
+    findings: AuditFinding[];
 }
 export interface ProjectContext {
     overview: string;

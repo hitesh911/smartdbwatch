@@ -6,10 +6,11 @@ import { detectTargets, introspect, isLocal, label, listSettings, resolveConnect
 import { describe, diffItems, neighbours, searchTables, tableIndex, toSnapshot, undoPlan } from './schema';
 import { needsReview, runRules } from './rules';
 import { findUsages, gitInfo, openUrl, Store } from './project';
-import type { Change, Connection, Finding, Level, ProjectContext, Severity, Snapshot } from './types';
-import { reviewInstructions } from './reviewer';
+import type { AuditFinding, AuditState, Change, Connection, Finding, Level, ProjectContext, Severity, Snapshot } from './types';
+import { auditInstructions, reviewInstructions } from './reviewer';
+import { auditRules, fixRequest, mergeAudit } from './audit';
 
-export const VERSION = '0.1.4';
+export const VERSION = '0.1.5';
 const UI = process.env.SCHEMAWATCH_UI ?? path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 
 class HttpError extends Error { constructor(readonly status: number, m: string) { super(m); } }
@@ -119,6 +120,47 @@ export async function startDaemon(root: string) {
         };
     };
 
+    /** The rule audit of the whole database, saved for the panel. Keeps the user's earlier decisions. */
+    const runAudit = () => locked(async (): Promise<AuditState> => {
+        if (!store.latest) throw new HttpError(409, `No schema yet: ${error ?? status}`);
+        const s = store.snapshot(store.latest)!;
+        const engine = target?.engine ?? (/mysql|maria/.test(String(s.diagram.databaseType)) ? 'mysql' : String(s.diagram.databaseType));
+        const next = { ...mergeAudit(store.audit, 'rules', auditRules(s, store.context, engine)), rulesAt: new Date().toISOString() };
+        store.saveAudit(next); emit('audit');
+        return next;
+    });
+
+    /** What the reviewer agent gets for a whole-database audit: a map, not every column, and what the rules already found. */
+    const auditBrief = () => {
+        if (!store.latest) throw new HttpError(409, `No schema yet: ${error ?? status}`);
+        const s = store.snapshot(store.latest)!;
+        const rules = store.audit.findings.filter((f) => f.source === 'rules');
+        return {
+            changeId: 'audit',
+            instructions: auditInstructions,
+            projectContext: store.context ?? 'Not saved yet. Read CLAUDE.md / README / docs before judging business logic.',
+            schemaMap: `${s.diagram.tables?.length ?? 0} tables. Call get_schema with table names for columns.\n${tableIndex(s)}`,
+            alreadyFoundByRules: rules.length ? rules.map((f) => `[${f.severity}] ${f.title}`) : 'Rules not run yet.',
+        };
+    };
+
+    const saveReviewerAudit = (b: Record<string, any>) => {
+        const sev: Severity[] = ['critical', 'high', 'medium', 'low'], lev = ['technical', 'structural', 'business', 'future', 'normalization'];
+        const fresh: AuditFinding[] = (b.findings ?? []).slice(0, 12).map((f: Record<string, any>) => {
+            const tables: string[] = Array.isArray(f.tables) ? f.tables.map(String) : f.table ? [String(f.table)] : [];
+            return {
+                id: '', key: `reviewer|${String(f.title ?? '').toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 60)}`, source: 'reviewer' as const,
+                severity: sev.includes(f.severity) ? f.severity : 'medium', level: lev.includes(f.level) ? f.level : 'structural',
+                title: String(f.title ?? 'Finding'), detail: String(f.detail ?? ''), consequence: f.consequence, suggestion: f.suggestion,
+                where: f.column && tables.length === 1 ? [`${tables[0]}.${f.column}`] : tables, tables,
+                path: Array.isArray(f.path) ? f.path.map(String).slice(0, 8) : [], status: 'open' as const,
+            };
+        });
+        const next = { ...mergeAudit(store.audit, 'reviewer', fresh), reviewerAt: new Date().toISOString(), reviewerSummary: String(b.summary ?? ''), request: undefined };
+        store.saveAudit(next); emit('audit');
+        return { ok: true, verdict: b.verdict, findings: fresh.length };
+    };
+
     /** Whether the reviewer agent should look at this change. */
     const wantsReview = (c: Change) => { const r = store.config.reviewer; return r.enabled && !c.review && (r.scope === 'all' || needsReview(c.items, c.findings)); };
     const row = (c: Change) => ({ ...c, tables: [...new Set(c.items.map((i) => i.table))], reviewNeeded: wantsReview(c) });
@@ -152,7 +194,19 @@ export async function startDaemon(root: string) {
         },
         'GET /api/changes': (_b, q) => store.changes().slice(0, Number(q.get('limit') ?? 100)).map(row),
         'GET /api/change': (_b, q) => { const c = need(q.get('id')); return { change: row(c), before: store.snapshot(c.before)?.diagram, after: store.snapshot(c.after)?.diagram }; },
-        'GET /api/brief': (_b, q) => brief(need(q.get('id') ?? store.changes()[0]?.id)),
+        'GET /api/brief': (_b, q) => (q.get('id') === 'audit' ? auditBrief() : brief(need(q.get('id') ?? store.changes()[0]?.id))),
+        'GET /api/audit/state': () => store.audit,
+        'POST /api/audit/run': () => runAudit(),
+        // From the panel: ask the reviewer agent for a whole-database review. It reaches the agent through the hooks.
+        'POST /api/audit/request': () => locked(async () => {
+            const a = store.audit;
+            if (a.request) return a;
+            store.saveFeedback([...store.feedback, { id: `f${Date.now().toString(36)}`, at: new Date().toISOString(), changeId: 'audit', kind: 'audit-request', delivered: false,
+                text: 'The user asked, from the SchemaWatch panel, for a full review of the database design. Start the schemawatch:db-reviewer agent with the task "audit" instead of a change id, and do not steer it. When it finishes, tell the user in two or three lines; every finding, with a Fix button, appears in the panel\'s Audit tab.' }]);
+            const next = { ...a, request: { at: new Date().toISOString(), status: 'waiting' as const } };
+            store.saveAudit(next); emit('audit');
+            return next;
+        }),
         'GET /api/context': () => store.context ?? {},
         'GET /api/candidates': () => listSettings(root),
         'POST /api/connect': async (b) => {
@@ -211,6 +265,7 @@ export async function startDaemon(root: string) {
             return { ok: true, openFindings: openFindings(c).map(({ id, severity, title, suggestion }) => ({ id, severity, title, suggestion })), reviewNeeded: wantsReview(c) };
         }),
         'POST /api/review': (b) => locked(async () => {
+            if (b.changeId === 'audit') return saveReviewerAudit(b);
             const c = need(b.changeId);
             const sev: Severity[] = ['critical', 'high', 'medium', 'low'], lev: Level[] = ['technical', 'structural', 'business', 'future'];
             const prev = c.findings.filter((f) => f.source !== 'reviewer');
@@ -226,6 +281,17 @@ export async function startDaemon(root: string) {
         }),
         // The user's decision from the panel, or the main agent saying how it dealt with a finding.
         'POST /api/decide': (b) => locked(async () => {
+            if (b.changeId === 'audit') {
+                const a = store.audit, f = a.findings.find((x) => x.id === b.findingId);
+                if (!f) throw new HttpError(404, `No audit finding ${b.findingId}. Run the audit again.`);
+                if (b.action === 'fix') {
+                    store.saveFeedback([...store.feedback, { id: `f${Date.now().toString(36)}`, at: new Date().toISOString(), changeId: 'audit', text: fixRequest(f, b.note), delivered: false }]);
+                    f.status = 'sent';
+                } else if (b.action === 'dismiss' || b.action === 'resolve') { f.status = b.action === 'dismiss' ? 'dismissed' : 'resolved'; f.note = b.note; }
+                else throw new HttpError(400, 'Unknown action');
+                store.saveAudit(a); emit('audit');
+                return { ok: true };
+            }
             const c = need(b.changeId);
             const f = b.findingId ? c.findings.find((x) => x.id === b.findingId) : undefined;
             if (b.findingId && !f) throw new HttpError(404, `No finding ${b.findingId} in ${c.id}`);
@@ -248,6 +314,9 @@ export async function startDaemon(root: string) {
         'POST /api/feedback/take': () => locked(async () => {
             const all = store.feedback, mine = all.filter((f) => !f.delivered);
             if (mine.length) { store.saveFeedback(all.map((f) => ({ ...f, delivered: true }))); emit('state'); }
+            // The panel says "handed to the agent" once the audit request has actually reached it.
+            const a = store.audit;
+            if (mine.some((f) => f.kind === 'audit-request') && a.request) { a.request.status = 'sent'; store.saveAudit(a); emit('audit'); }
             return mine;
         }),
         /** What the agent still owes the log. Each change is raised once, so nobody gets nagged in a loop. */
@@ -270,24 +339,16 @@ export async function startDaemon(root: string) {
             store.saveConfig(c); emit('state');
             return { ...c.reviewer, guard: c.guard };
         },
+        // For the agent: runs the rule audit (the panel shows it too) and returns it compact, without the fix paths.
         'GET /api/audit': async () => {
-            if (!store.latest) throw new HttpError(409, `No schema yet: ${error ?? status}`);
-            const s = store.snapshot(store.latest)!;
-            const empty = { ...s, id: 'empty', diagram: { ...s.diagram, tables: [], relationships: [] } };
-            const all = runRules({ after: s, items: diffItems(empty, s), context: store.context, usages: () => [] });
-            // A large schema can fail the same rule hundreds of times: say it once, with the places it applies to.
-            const sev: Severity[] = ['critical', 'high', 'medium', 'low'];
-            const groups = new Map<string, { severity: Severity; level: Level; problem: string; consequence?: string; suggestion?: string; where: string[] }>();
-            for (const f of all) {
-                const key = `${f.severity}|${f.detail}`;
-                if (!groups.has(key)) groups.set(key, { severity: f.severity, level: f.level, problem: f.detail, consequence: f.consequence, suggestion: f.suggestion, where: [] });
-                groups.get(key)!.where.push(f.column ? `${f.table}.${f.column}` : (f.table ?? f.title));
-            }
-            const out = [...groups.values()].sort((a, b) => sev.indexOf(a.severity) - sev.indexOf(b.severity)).map((g) => ({
-                ...g, count: g.where.length, where: g.where.length > 12 ? [...g.where.slice(0, 12), `...and ${g.where.length - 12} more`] : g.where,
-                suggestion: g.where.length > 1 ? g.suggestion?.replace(/\b[\w.]+\(\w+\)|\b\w+\.\w+\b/g, '<each>') : g.suggestion,
-            }));
-            return { total: all.length, groups: out };
+            const a = await runAudit();
+            return {
+                findings: a.findings.filter((f) => f.status === 'open').map((f) => ({
+                    id: f.id, source: f.source, severity: f.severity, level: f.level, title: f.title, detail: f.detail, suggestion: f.suggestion,
+                    count: f.where.length, where: f.where.length > 12 ? [...f.where.slice(0, 12), `...and ${f.where.length - 12} more`] : f.where,
+                })),
+                note: 'Each finding has a non-breaking fix path in the panel\'s Audit tab, where the user can send it to you with Fix.',
+            };
         },
     };
 

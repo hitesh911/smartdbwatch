@@ -76,8 +76,38 @@ try {
     const map = (await api('GET', 'schema')).text;
     assert.match(map, /^36 tables\./); assert.match(map, /\nshop7 \(2\)\n/); assert.doesNotMatch(map, /total float/);
     assert.match((await api('GET', 'schema?search=servers')).text, /table servers/);
-    const audit = await api('GET', 'audit'), money = audit.groups.find((g) => /Floating point/.test(g.problem));
+    const audit = await api('GET', 'audit'), money = audit.findings.find((g) => /Floating point/.test(g.detail));
     assert.equal(money.count, 35); assert.equal(money.where.length, 13, 'twelve places, then a count');
+    assert.equal(money.title, '35 money columns are stored as floating point');
+
+    // The panel's Audit tab: normal-form checks, Fix with a safe path, and a reviewer audit asked for by the user.
+    db2.exec(`create table customers(id integer primary key, name text, email text);
+        create table orders(id integer primary key, customer_id integer references customers(id), customer_name text, phone1 text, phone2 text, tag_ids text)`);
+    await api('POST', 'check', { source: 'agent' });
+    const run = await api('POST', 'audit/run', {});
+    const find = (re) => run.findings.find((f) => re.test(f.title));
+    assert.ok(find(/orders repeats phone in phone1, phone2/), '1NF: numbered columns');
+    assert.ok(find(/orders\.tag_ids holds a list/), '1NF: a list in one column');
+    assert.ok(find(/orders\.customer_name copies customers\.name/), '3NF: a copied value');
+    assert.ok(find(/customers\.email is not unique/), 'natural key');
+    const copied = find(/copies customers\.name/);
+    assert.ok(copied.path.length >= 2 && copied.tables.includes('orders'));
+    await api('POST', 'decide', { changeId: 'audit', findingId: copied.id, action: 'fix', note: 'keep old names on old orders' });
+    const fixText = (await api('POST', 'feedback/take', {})).map((f) => f.text).join('\n');
+    for (const want of [/Non-breaking path:\n1\./, /keep old names on old orders/, /resolve_finding with changeId "audit"/]) assert.match(fixText, want);
+    assert.equal((await api('POST', 'audit/run', {})).findings.find((f) => f.key === copied.key).status, 'sent', 'a re-run keeps what the user decided');
+    assert.equal((await api('POST', 'audit/request', {})).request.status, 'waiting');
+    assert.match((await api('POST', 'feedback/take', {}))[0].text, /schemawatch:db-reviewer agent with the task "audit"/);
+    assert.equal((await api('GET', 'audit/state')).request.status, 'sent', 'the panel sees the request reach the agent');
+    const ab = await api('GET', 'brief?id=audit');
+    assert.match(ab.instructions, /NORMAL FORMS/); assert.match(ab.schemaMap, /orders \(6\) -> customers/);
+    await api('POST', 'review', { changeId: 'audit', verdict: 'approve_with_notes', summary: 'Mostly sound.', findings: [{ level: 'normalization', severity: 'high', title: 'Order totals are stored twice', detail: 'd', tables: ['orders'], path: ['Add', 'Backfill', 'Switch', 'Drop later'] }] });
+    const after = await api('GET', 'audit/state');
+    assert.equal(after.request, undefined); assert.equal(after.reviewerSummary, 'Mostly sound.');
+    const rev = after.findings.find((f) => f.source === 'reviewer');
+    assert.equal(rev.path.length, 4); assert.ok(after.findings.some((f) => f.source === 'rules'), 'rule findings stay');
+    await api('POST', 'decide', { changeId: 'audit', findingId: rev.id, action: 'resolve', note: 'done' });
+    assert.equal((await api('GET', 'audit/state')).findings.find((f) => f.id === rev.id).status, 'resolved');
     // Last: it swaps the daemon on the same port, and fetch's pooled sockets to the old one would then be dead.
     const info = path.join(root2, '.schemawatch/daemon.json'), old = JSON.parse(fs.readFileSync(info));
     fs.writeFileSync(info, JSON.stringify({ ...old, version: '0.0.0' }));

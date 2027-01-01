@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
-import type { Change, Config, Feedback, ProjectContext, Snapshot } from './types';
+import type { AuditState, Change, Config, Feedback, ProjectContext, Snapshot } from './types';
 
 /** Opens a page in the user's default browser. Fails silently: a missing browser must not break anything. */
 export function openUrl(url: string) {
@@ -67,6 +67,8 @@ export class Store {
     clearLocalUrl() { fs.rmSync(path.join(this.dir, 'local.json'), { force: true }); }
     get context(): ProjectContext | undefined { return this.read('context.json'); }
     saveContext(c: ProjectContext) { this.write('context.json', c); }
+    get audit(): AuditState { return this.read('audit.json') ?? { findings: [] }; }
+    saveAudit(a: AuditState) { this.write('audit.json', a); }
     get feedback(): Feedback[] { return this.read('feedback.json') ?? []; }
     saveFeedback(f: Feedback[]) { this.write('feedback.json', f.slice(-200)); }
     get latest(): string | undefined { return this.read<{ id: string }>('latest.json')?.id; }

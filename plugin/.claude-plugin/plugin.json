@@ -1,6 +1,6 @@
 {
   "name": "schemawatch",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Live ChartDB diagram, change log and reviewer agent for your database while an AI agent codes.",
   "author": { "name": "Hitesh" },
   "license": "AGPL-3.0-only",

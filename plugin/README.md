@@ -21,7 +21,13 @@ Restart Claude Code in your project and run `/schemawatch:connect`. It looks at 
 | `/schemawatch:open` | Open the diagram and log (the first connect opens it by itself) |
 | `/schemawatch:reviewer on`, `off`, `advise`, `strict` | Set the reviewer. Strict sends the agent back once per turn while serious findings are open |
 | `/schemawatch:reviewer risky`, `all` | Review only risky changes (default: new or dropped tables, dropped or altered columns, anything the rules flag), or every change |
-| `/schemawatch:audit` | Check the whole existing database |
+| `/schemawatch:audit` | Check the whole existing database (also in the panel's Audit tab) |
+
+### The panel
+
+- **Changes**: every structure change with the feature, reason, code, findings, and Undo or Fix buttons.
+- **Audit**: **Run checks** is instant and uses no tokens. It checks keys, types, indexes and normal forms (numbered columns, lists in one column, copied values, natural keys that can repeat). **Deep review** asks the reviewer agent to review the whole design against your business rules. Every finding has a safe, non-breaking path and a **Fix** button that sends the problem, the reviewer's notes and the path to the main agent.
+- The browser cannot start Claude by itself. Fix and Deep review reach it at its next step, or with your next message in Claude Code. The panel shows when a request is waiting.
 
 ## Codex, Antigravity and other MCP clients
 
