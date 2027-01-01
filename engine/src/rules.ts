@@ -26,6 +26,18 @@ export function tenantColumn(s: Snapshot, ctx?: ProjectContext): string | undefi
     return TENANT.find((c) => tables.filter((t) => t.fields.some((f) => f.name === c)).length / tables.length >= 0.5);
 }
 
+/**
+ * Whether a change is worth a reviewer agent, which costs tens of thousands of tokens. New or dropped tables,
+ * dropped or altered columns, removed links, checks or unique indexes, and anything the rules flagged above low
+ * are. A new nullable column, a plain index or a new link are not: the rules already check those.
+ */
+export function needsReview(items: ChangeItem[], findings: Finding[]): boolean {
+    if (findings.some((f) => f.source === 'rules' && f.status === 'open' && f.severity !== 'low')) return true;
+    return items.some((i) =>
+        ['table.added', 'table.removed', 'column.removed', 'column.changed', 'fk.removed', 'check.removed', 'index.changed'].includes(i.kind) ||
+        (i.kind === 'index.removed' && /^UNIQUE/.test(i.before ?? '')));
+}
+
 export function runRules({ before, after, items, context, usages }: RuleInput): Finding[] {
     const out: Finding[] = [];
     let n = 0;

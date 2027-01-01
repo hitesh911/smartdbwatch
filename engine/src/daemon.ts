@@ -3,13 +3,13 @@ import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { detectTargets, introspect, isLocal, label, listSettings, resolveConnection, targetFromUrl, type Target } from './db';
-import { describe, diffItems, neighbours, toSnapshot, undoPlan } from './schema';
-import { runRules } from './rules';
-import { findUsages, gitInfo, Store } from './project';
+import { describe, diffItems, neighbours, searchTables, tableIndex, toSnapshot, undoPlan } from './schema';
+import { needsReview, runRules } from './rules';
+import { findUsages, gitInfo, openUrl, Store } from './project';
 import type { Change, Connection, Finding, Level, ProjectContext, Severity, Snapshot } from './types';
 import { reviewInstructions } from './reviewer';
 
-export const VERSION = '0.1.3';
+export const VERSION = '0.1.4';
 const UI = process.env.SCHEMAWATCH_UI ?? path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'ui');
 
 class HttpError extends Error { constructor(readonly status: number, m: string) { super(m); } }
@@ -97,24 +97,31 @@ export async function startDaemon(root: string) {
     const brief = (c: Change) => {
         const before = store.snapshot(c.before)!, after = store.snapshot(c.after)!;
         const tables = [...new Set(c.items.map((i) => i.table))];
+        const near = neighbours(after, tables).filter((t) => !tables.includes(t));
         const levels = store.config.reviewer.levels;
+        // Only the modules this change touches, in full; the others by name. A large app's context can be long.
+        const ctx = store.context, touches = (m: { tables?: string[] }) => !m.tables?.length || m.tables.some((t) => tables.includes(t) || near.includes(t));
         return {
             changeId: c.id,
             instructions: reviewInstructions((Object.keys(levels) as Level[]).filter((l) => levels[l])),
-            projectContext: store.context ?? 'Not saved yet. Read CLAUDE.md / README / docs before judging business logic.',
+            projectContext: ctx ? { ...ctx, modules: ctx.modules?.filter(touches), otherModules: ctx.modules?.filter((m) => !touches(m)).map((m) => m.name) } : 'Not saved yet. Read CLAUDE.md / README / docs before judging business logic.',
             report: c.report ?? 'The coding agent has not said which feature this belongs to.',
             trigger: c.trigger,
             changedFiles: c.git.files.slice(0, 25),
             changes: c.items.map((i) => i.text),
             alreadyFoundByRules: c.findings.filter((f) => f.source === 'rules').map((f) => `[${f.severity}] ${f.title}`),
             schemaBefore: describe(before, tables) || '(tables did not exist)',
-            schemaAfter: describe(after, neighbours(after, tables)),
+            schemaAfter: describe(after, tables) || '(tables were dropped)',
+            // A hub table such as shops links to most of the schema: name the linked tables, do not print them.
+            linkedTables: near.length ? `${tableIndex(after, near, 30)}\nCall get_schema with table names for the columns of any of these.` : undefined,
             undo: c.undo,
             recentChanges: store.changes().filter((x) => x.seq < c.seq).slice(0, 5).map((x) => `${x.id}: ${x.report?.feature ?? x.items[0]?.text}`),
         };
     };
 
-    const row = (c: Change) => ({ ...c, tables: [...new Set(c.items.map((i) => i.table))] });
+    /** Whether the reviewer agent should look at this change. */
+    const wantsReview = (c: Change) => { const r = store.config.reviewer; return r.enabled && !c.review && (r.scope === 'all' || needsReview(c.items, c.findings)); };
+    const row = (c: Change) => ({ ...c, tables: [...new Set(c.items.map((i) => i.table))], reviewNeeded: wantsReview(c) });
     const need = (id: unknown) => { const c = store.change(String(id)); if (!c) throw new HttpError(404, `No change ${id}`); return c; };
     const state = () => {
         const s = store.latest ? store.snapshot(store.latest) : undefined;
@@ -134,8 +141,14 @@ export async function startDaemon(root: string) {
         'GET /api/diagram': () => { if (!store.latest) throw new HttpError(404, 'No schema yet'); const s = store.snapshot(store.latest)!; return { snapshot: s.id, diagram: s.diagram }; },
         'GET /api/schema': (_b, q) => {
             if (!store.latest) throw new HttpError(409, `No schema yet: ${error ?? status}`);
-            const s = store.snapshot(store.latest)!; const only = q.get('tables')?.split(',').map((x) => x.trim()).filter(Boolean);
-            return { text: describe(s, only?.length ? only : undefined) || 'No matching tables.' };
+            const s = store.snapshot(store.latest)!, total = s.diagram.tables?.length ?? 0;
+            const named = q.get('tables')?.split(',').map((x) => x.trim()).filter(Boolean);
+            const search = q.get('search')?.trim();
+            const only = named?.length ? named : search ? searchTables(s, search) : undefined;
+            if (only && !only.length) return { text: 'No matching tables.' };
+            // The whole schema of a large app runs to tens of thousands of tokens. Give the map, and columns on request.
+            if (only ? only.length <= 25 : total <= 30) return { text: describe(s, only) || 'No matching tables.' };
+            return { text: `${only ? only.length : total} tables. Columns are shown for up to 25 at a time: call again with tables (or a narrower search).\n${tableIndex(s, only)}` };
         },
         'GET /api/changes': (_b, q) => store.changes().slice(0, Number(q.get('limit') ?? 100)).map(row),
         'GET /api/change': (_b, q) => { const c = need(q.get('id')); return { change: row(c), before: store.snapshot(c.before)?.diagram, after: store.snapshot(c.after)?.diagram }; },
@@ -167,9 +180,14 @@ export async function startDaemon(root: string) {
             cfg.connection = { ...cfg.connection, allowRemote: !!b.allowRemote };
             if (b.name) cfg.name = String(b.name);
             store.saveConfig(cfg);
+            const first = !store.latest;
             const change = await check({ source: 'agent' });
             emit('state');
-            return { ...state(), change: change?.id };
+            // First connection in this project: show the user the diagram without making them ask. Not when a panel
+            // is already open, and never in tests or headless runs (SCHEMAWATCH_NO_OPEN=1).
+            const opened = first && status === 'connected' && clients.size === 0 && !process.env.SCHEMAWATCH_NO_OPEN && b.open !== false;
+            if (opened) openUrl(`http://127.0.0.1:${port}/`);
+            return { ...state(), change: change?.id, panelOpened: opened };
         },
         'POST /api/pause': () => { pausedUntil = Date.now() + 300e3; return { ok: true }; },
         'POST /api/check': async (b) => {
@@ -190,7 +208,7 @@ export async function startDaemon(root: string) {
             const c = need(b.changeId);
             c.report = { feature: b.feature, changeType: b.changeType ?? 'other', reason: b.reason ?? '', module: b.module, files: b.files, at: new Date().toISOString() };
             store.saveChange(c); emit('change', { id: c.id });
-            return { ok: true, openFindings: openFindings(c), reviewNeeded: store.config.reviewer.enabled && !c.review };
+            return { ok: true, openFindings: openFindings(c).map(({ id, severity, title, suggestion }) => ({ id, severity, title, suggestion })), reviewNeeded: wantsReview(c) };
         }),
         'POST /api/review': (b) => locked(async () => {
             const c = need(b.changeId);
@@ -236,7 +254,7 @@ export async function startDaemon(root: string) {
         'POST /api/pending': (b) => locked(async () => {
             const r = store.config.reviewer;
             const mine = store.changes().slice(0, 20).filter((c) => c.trigger.source !== 'watch' || c.trigger.agent || c.report);
-            const report = mine.filter((c) => !c.report && !c.asked.report), review = r.enabled ? mine.filter((c) => !c.review && !c.asked.review) : [];
+            const report = mine.filter((c) => !c.report && !c.asked.report), review = mine.filter((c) => wantsReview(c) && !c.asked.review);
             const blocking = r.enabled && r.mode === 'gate' ? mine.slice(0, 5).flatMap((c) => c.findings.filter((f) => f.status === 'open' || f.status === 'sent').filter((f) => f.severity === 'critical' || f.severity === 'high').map((f) => `${c.id}/${f.id} [${f.severity}] ${f.title}`)) : [];
             if (b.mark) for (const c of new Set([...report, ...review])) { if (report.includes(c)) c.asked.report = true; if (review.includes(c)) c.asked.review = true; store.saveChange(c); }
             return { report: report.map((c) => c.id), review: review.map((c) => c.id), blocking };
@@ -247,6 +265,7 @@ export async function startDaemon(root: string) {
             if (typeof b.enabled === 'boolean') c.reviewer.enabled = b.enabled;
             if (typeof b.guard === 'boolean') c.guard = b.guard;
             if (b.mode === 'advise' || b.mode === 'gate') c.reviewer.mode = b.mode;
+            if (b.scope === 'risky' || b.scope === 'all') c.reviewer.scope = b.scope;
             if (b.levels) for (const k of Object.keys(c.reviewer.levels) as Level[]) if (typeof b.levels[k] === 'boolean') c.reviewer.levels[k] = b.levels[k];
             store.saveConfig(c); emit('state');
             return { ...c.reviewer, guard: c.guard };
@@ -255,7 +274,20 @@ export async function startDaemon(root: string) {
             if (!store.latest) throw new HttpError(409, `No schema yet: ${error ?? status}`);
             const s = store.snapshot(store.latest)!;
             const empty = { ...s, id: 'empty', diagram: { ...s.diagram, tables: [], relationships: [] } };
-            return runRules({ after: s, items: diffItems(empty, s), context: store.context, usages: () => [] });
+            const all = runRules({ after: s, items: diffItems(empty, s), context: store.context, usages: () => [] });
+            // A large schema can fail the same rule hundreds of times: say it once, with the places it applies to.
+            const sev: Severity[] = ['critical', 'high', 'medium', 'low'];
+            const groups = new Map<string, { severity: Severity; level: Level; problem: string; consequence?: string; suggestion?: string; where: string[] }>();
+            for (const f of all) {
+                const key = `${f.severity}|${f.detail}`;
+                if (!groups.has(key)) groups.set(key, { severity: f.severity, level: f.level, problem: f.detail, consequence: f.consequence, suggestion: f.suggestion, where: [] });
+                groups.get(key)!.where.push(f.column ? `${f.table}.${f.column}` : (f.table ?? f.title));
+            }
+            const out = [...groups.values()].sort((a, b) => sev.indexOf(a.severity) - sev.indexOf(b.severity)).map((g) => ({
+                ...g, count: g.where.length, where: g.where.length > 12 ? [...g.where.slice(0, 12), `...and ${g.where.length - 12} more`] : g.where,
+                suggestion: g.where.length > 1 ? g.suggestion?.replace(/\b[\w.]+\(\w+\)|\b\w+\.\w+\b/g, '<each>') : g.suggestion,
+            }));
+            return { total: all.length, groups: out };
         },
     };
 

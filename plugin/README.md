@@ -18,8 +18,9 @@ Restart Claude Code in your project and run `/schemawatch:connect`. It looks at 
 | Command | What it does |
 | --- | --- |
 | `/schemawatch:connect` | Connect and learn the project |
-| `/schemawatch:open` | Open the diagram and log |
+| `/schemawatch:open` | Open the diagram and log (the first connect opens it by itself) |
 | `/schemawatch:reviewer on`, `off`, `advise`, `strict` | Set the reviewer. Strict sends the agent back once per turn while serious findings are open |
+| `/schemawatch:reviewer risky`, `all` | Review only risky changes (default: new or dropped tables, dropped or altered columns, anything the rules flag), or every change |
 | `/schemawatch:audit` | Check the whole existing database |
 
 ## Codex, Antigravity and other MCP clients

@@ -37,6 +37,15 @@ Plugin surface in `plugin/`: `skills/*/SKILL.md` (the slash commands `connect`, 
 
 The UI's live panel (change log, findings, the undo/fix buttons that send feedback) is ChartDB code. It lives only in `chartdb-live-panel.patch` (`src/live/*` plus router and editor changes). To change it, edit inside `./chartdb`, then regenerate the patch with `git -C chartdb diff > ../chartdb-live-panel.patch`. Its TypeScript types (`live-client.ts`) mirror `engine/src/types.ts`, so keep the two in sync.
 
+## Token budget
+
+Everything SchemaWatch returns lands in an agent's context, so outputs are kept small on purpose. Check sizes on a large schema (200+ tables) when you change an output.
+- `get_schema` with no arguments on more than 30 tables returns `tableIndex` (one line per table), and columns for at most 25 named or searched tables.
+- `brief()` prints only the changed tables in full, names the linked tables, and includes only the project-context modules the change touches.
+- `/api/audit` groups findings by problem and caps the list of places.
+- MCP replies are compact JSON with nulls dropped.
+- The reviewer agent is the biggest cost: `needsReview` (`rules.ts`) decides which changes get one, unless `reviewer.scope` is `all`.
+
 ## Invariants to keep
 
 - Read structure and approximate row counts only, never row data, always in a read-only session. Never run the undo SQL.

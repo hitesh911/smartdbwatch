@@ -12,7 +12,7 @@ description: Connect SchemaWatch to this project's database, save the project co
    - The user names a variable: pass it as `envVar`.
    - "needs approval": the database is not on this computer. Tell the user which host it is, and that only its structure is read, inside a read-only session. Pass `allowRemote: true` only after a clear yes.
    - Still nothing (the settings live in a secrets manager, or are hard-coded): ask the user to run `! node "${CLAUDE_PLUGIN_ROOT}/dist/schemawatch.mjs" connect --url <address>` themselves. Never ask for a password in chat.
-2. Learn the project: CLAUDE.md, README, docs, route files, models, and `get_schema`.
-3. Call `save_project_context`: what the product does, its modules and their tables, the business rules you found evidence for, the tenant column, the money type. Then show the user the business rules in a short list and ask what is missing or wrong. The reviewer depends on these.
+2. Learn the project, spending as little as you can: CLAUDE.md, README and the docs index first. Call `get_schema` with no arguments for the one-line-per-table map, and with table names only where you need columns. Open a model or migration only to confirm a rule you are unsure of. Do not read every model or route file.
+3. Call `save_project_context`, kept short because every review reads it: a one-paragraph overview, modules with their tables, business rules as one line each (at most about 15, only those with evidence), the tenant column and the money type. Then show the user the rules in a short list and ask what is missing or wrong.
 4. Offer `audit_schema` for problems that are already there.
-5. Give the user the panel address.
+5. The first connect opens the panel in the browser (`panelOpened`). Give the user its address in one line, and mention `/schemawatch:open` to bring it back later.

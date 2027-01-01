@@ -118,7 +118,8 @@ export interface Connection {
 export interface Config {
     name?: string;
     connection?: Connection;
-    reviewer: { enabled: boolean; mode: 'advise' | 'gate'; levels: Record<Level, boolean> };
+    /** scope "risky" (default) runs the reviewer agent only on changes that need it (see needsReview); "all" on every change. */
+    reviewer: { enabled: boolean; mode: 'advise' | 'gate'; scope?: 'risky' | 'all'; levels: Record<Level, boolean> };
     /** Ask before commands that destroy tables, columns or rows. */
     guard: boolean;
     pollSeconds: number;

@@ -198,9 +198,33 @@ export function describe(s: Snapshot, only?: string[]): string {
                 return `  ${columnText(f)}${l ? ` -> ${l.refTable}.${l.refColumn}${rule ? ` [${rule}]` : ''}` : ''}`;
             });
             const idx = t.indexes.filter((i) => !i.isPrimaryKey).map((i) => `  ${i.unique ? 'unique' : 'index'}(${i.fieldIds.map((x) => t.fields.find((f) => f.id === x)?.name).join(', ')})`);
-            return `${t.isView ? 'view' : 'table'} ${n}  ~${s.meta.rows[n] ?? 0} rows\n${[...lines, ...idx].join('\n')}`;
+            const rows = s.meta.rows[n];
+            return `${t.isView ? 'view' : 'table'} ${n}${rows > 0 ? `  ~${rows} rows` : ''}\n${[...lines, ...idx].join('\n')}`;
         })
         .join('\n\n');
+}
+
+/** One line per table: column count, rows, and what it links to. About a tenth of describe() on a large schema. */
+export function tableIndex(s: Snapshot, only?: string[], max = Infinity): string {
+    const refs = new Map<string, Set<string>>();
+    for (const r of s.diagram.relationships ?? []) {
+        const e = fkEnds(s.diagram, r.id);
+        if (!refs.has(e.table)) refs.set(e.table, new Set());
+        refs.get(e.table)!.add(e.refTable);
+    }
+    const list = (s.diagram.tables ?? []).filter((t) => !only || only.includes(tname(t)));
+    const lines = list.slice(0, max).map((t) => {
+        const n = tname(t), rows = s.meta.rows[n], to = refs.get(n);
+        return `${t.isView ? 'view ' : ''}${n} (${t.fields.length}${rows > 0 ? `, ~${rows} rows` : ''})${to ? ` -> ${[...to].join(', ')}` : ''}`;
+    });
+    if (list.length > max) lines.push(`...and ${list.length - max} more`);
+    return lines.join('\n');
+}
+
+/** Tables whose name, or one of whose columns, contains the text. */
+export function searchTables(s: Snapshot, text: string): string[] {
+    const q = text.toLowerCase();
+    return (s.diagram.tables ?? []).filter((t) => tname(t).toLowerCase().includes(q) || t.fields.some((f) => f.name.toLowerCase().includes(q))).map(tname);
 }
 
 export function neighbours(s: Snapshot, tables: string[]): string[] {
